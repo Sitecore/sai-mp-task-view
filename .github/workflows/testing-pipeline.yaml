@@ -97,7 +97,7 @@ jobs:
 
       - name: Upload SBOM artifact
         if: success() && (steps.changes.outputs.dependencies == 'true' || steps.release.outputs.is_release == 'true')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: sbom-${{ github.event.pull_request.number || github.run_id }}
           path: sbom.cdx.json
