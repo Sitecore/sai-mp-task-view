@@ -97,7 +97,7 @@ jobs:
 
       - name: Setup Node
         if: steps.run-oss.outputs.value == 'true' || steps.run-code.outputs.value == 'true' || github.event_name == 'push'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: "npm"
