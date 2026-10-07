@@ -39,7 +39,7 @@ jobs:
 
     steps:
       - name: Checkout (full history for NX affected)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -155,7 +155,7 @@ jobs:
   #   runs-on: ubuntu-latest
   #   timeout-minutes: 35
   #   steps:
-  #     - uses: actions/checkout@v4
+  #     - uses: actions/checkout@v7
   #       with:
   #         fetch-depth: 0
   #     - uses: nrwl/nx-set-shas@v4
