@@ -2,6 +2,7 @@
   "name": "sai-mp-jira-task-view",
   "version": "0.1.0",
   "private": true,
+  "description": "Sitecore AI marketplace task view",
   "workspaces": [
     "tools/generators",
     "libs/task-e2e"
