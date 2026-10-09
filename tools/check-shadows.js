@@ -15,6 +15,7 @@
  *
  * Usage:
  *   node tools/check-shadows.js
+ * CI probe: this file is on the testing-pipeline shadows path filter.
  */
 
 const fs = require("node:fs");
