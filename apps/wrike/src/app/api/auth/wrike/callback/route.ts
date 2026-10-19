@@ -4,7 +4,7 @@ import { type NextRequest, NextResponse } from "next/server";
 
 import { env } from "@/lib/config";
 import { createWrikeTokenStore } from "@/lib/tokenStore";
-import { normalizeWrikeHost } from "@/lib/wrikeHost";
+import { normalizeWrikeHost, wrikeCurrentUserUrl } from "@/lib/wrikeHost";
 
 const WRIKE_TOKEN_URL = "https://login.wrike.com/oauth2/token";
 
@@ -59,11 +59,12 @@ export async function GET(request: NextRequest) {
   }
   const expiry = expires_in ? new Date(Date.now() + expires_in * 1000).toISOString() : undefined;
 
-  // Validate and normalise the data-centre host from the token response.
-  // Skipping this check would allow SSRF — always validate dynamic hosts.
+  // The token `host` is untrusted. Only a literal allowlisted Wrike URL may be fetched.
   let platformSite: string;
+  let profileUrl: string;
   try {
     platformSite = normalizeWrikeHost(tokenData.host ?? "");
+    profileUrl = wrikeCurrentUserUrl(tokenData.host ?? "");
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Invalid host in token response.";
     console.error("[callback] Host validation failed:", msg, { host: tokenData.host });
@@ -71,7 +72,7 @@ export async function GET(request: NextRequest) {
   }
 
   // Fetch the platform user profile to get a stable userId.
-  const profileRes = await fetch(`${platformSite}/api/v4/contacts?me=true`, {
+  const profileRes = await fetch(profileUrl, {
     headers: { Authorization: `Bearer ${access_token}` },
   });
   if (!profileRes.ok) {
