@@ -4,7 +4,7 @@ import { type NextRequest, NextResponse } from "next/server";
 
 import { env } from "@/lib/config";
 import { createWrikeTokenStore } from "@/lib/tokenStore";
-import { normalizeWrikeHost, wrikeCurrentUserUrl } from "@/lib/wrikeHost";
+import { normalizeWrikeHost } from "@/lib/wrikeHost";
 
 const WRIKE_TOKEN_URL = "https://login.wrike.com/oauth2/token";
 
@@ -59,22 +59,28 @@ export async function GET(request: NextRequest) {
   }
   const expiry = expires_in ? new Date(Date.now() + expires_in * 1000).toISOString() : undefined;
 
-  // The token `host` is untrusted. Only a literal allowlisted Wrike URL may be fetched.
+  // The token `host` is untrusted. Fetch only a literal allowlisted Wrike URL.
   let platformSite: string;
-  let profileUrl: string;
   try {
     platformSite = normalizeWrikeHost(tokenData.host ?? "");
-    profileUrl = wrikeCurrentUserUrl(tokenData.host ?? "");
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Invalid host in token response.";
     console.error("[callback] Host validation failed:", msg, { host: tokenData.host });
     return NextResponse.json({ error: msg }, { status: 502 });
   }
 
-  // Fetch the platform user profile to get a stable userId.
-  const profileRes = await fetch(profileUrl, {
-    headers: { Authorization: `Bearer ${access_token}` },
-  });
+  // Each fetch argument is a string literal so the URL cannot come from `host`.
+  const headers = { Authorization: `Bearer ${access_token}` };
+  let profileRes: Response;
+  if (platformSite === "https://www.wrike.com") {
+    profileRes = await fetch("https://www.wrike.com/api/v4/contacts?me=true", { headers });
+  } else if (platformSite === "https://app-us2.wrike.com") {
+    profileRes = await fetch("https://app-us2.wrike.com/api/v4/contacts?me=true", { headers });
+  } else if (platformSite === "https://app-eu.wrike.com") {
+    profileRes = await fetch("https://app-eu.wrike.com/api/v4/contacts?me=true", { headers });
+  } else {
+    return NextResponse.json({ error: "Wrike host is not on the allowlist." }, { status: 502 });
+  }
   if (!profileRes.ok) {
     return NextResponse.json({ error: "Could not fetch user profile" }, { status: 502 });
   }
