@@ -54,7 +54,10 @@ jobs:
         # Writes CHANGELOG.md and bumps package.json without any git operations.
         # GitHub Release creation is handled manually in release-publish.yml so
         # the release owner can edit the notes first.
-        run: npx nx release --skip-publish --gitCommit=false --gitTag=false
+        run: |
+          npx nx release version --git-commit=false --git-tag=false --stage-changes=false
+          VERSION=$(node -p "require('./package.json').version")
+          npx nx release changelog "$VERSION" --git-commit=false --git-tag=false --stage-changes=false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
