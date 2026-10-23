@@ -1,18 +1,31 @@
+import { WebPubSubServiceClient } from "@azure/web-pubsub";
+import { query } from "@mp/db";
 import { NextRequest, NextResponse } from "next/server";
 
 import { env } from "@/lib/config";
-import { createSupabaseServerClient } from "@/lib/supabaseClient";
 import { verifyJiraWebhookSignature } from "@/lib/webhookSignature";
 
 /**
  * Jira Cloud webhook handler (admin webhooks or REST-registered).
  * Events: jira:issue_created, jira:issue_updated, jira:issue_deleted.
- * Responds quickly; only persists event for Realtime-driven UI invalidation.
+ * Responds quickly; only persists event for UI invalidation via
+ * /api/jira/sync-signal.
  * No heavy refetch or Jira API calls here (serverless-safe).
  *
  * When JIRA_WEBHOOK_SECRET is configured, the X-Hub-Signature header is verified
  * before the body is parsed. Requests that fail verification are rejected with 401.
+ *
+ * When AZURE_WEBPUBSUB_CONNECTION_STRING is configured, the event is also
+ * published to a Web PubSub group named after the projectKey so connected
+ * browsers receive an instant push without polling.
  */
+
+const WPS_HUB = "jira";
+
+const wpsServiceClient = env.AZURE_WEBPUBSUB_CONNECTION_STRING
+  ? new WebPubSubServiceClient(env.AZURE_WEBPUBSUB_CONNECTION_STRING, WPS_HUB)
+  : null;
+
 export async function POST(request: NextRequest) {
   // Read raw body first — required for HMAC verification before JSON parsing.
   const rawBody = await request.text();
@@ -76,24 +89,31 @@ export async function POST(request: NextRequest) {
             ? "issue_deleted"
             : webhookEvent || "unknown";
 
-    const supabase = createSupabaseServerClient();
-    const { error } = await supabase.from("jira_webhook_events").insert({
-      issue_key: issueKey,
-      project_key: projectKey,
-      event_type: eventType,
-      occurred_at: new Date().toISOString(),
-    });
-
-    if (error) {
-      console.error("[webhooks/jira] Supabase insert failed:", error.message, {
+    try {
+      await query(
+        `insert into jira_webhook_events (issue_key, project_key, event_type)
+         values ($1, $2, $3)`,
+        [issueKey, projectKey, eventType],
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "unknown error";
+      console.error("[webhooks/jira] Insert failed:", message, {
         issueKey,
         projectKey,
         eventType,
       });
       return NextResponse.json({ ok: true }, { status: 200 });
     }
+
     if (process.env.NODE_ENV === "development") {
       console.log("[webhooks/jira] Stored event:", eventType, issueKey, projectKey);
+    }
+
+    if (wpsServiceClient) {
+      wpsServiceClient
+        .group(projectKey)
+        .sendToAll({ issueKey, projectKey, eventType })
+        .catch((err: unknown) => console.error("[webhooks/jira] Web PubSub publish failed:", err));
     }
 
     return NextResponse.json({ ok: true }, { status: 200 });

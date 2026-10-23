@@ -30,11 +30,19 @@ capabilities:
   hasCommentReplies: false
   hasSubtasks: false
   hasStatusTransitions: false
+  workflowScopedStatusSelection: false
   hasAiWorkBreakdown: false
   richTextFormat: plain
+  dueDateDisplay: date # date | datetime — read-only due date formatting in shared UI
   apiStyle: rest # rest | graphql — generator default for axios vs createGraphQLClient
   hasSites: false
   hasSetupWizard: false
+
+# Root-level test metadata
+# This is intentionally outside of the capabilities block.
+e2e:
+  enabled: false
+  concreteImpl: false # when enabled: true, set concreteImpl: true for full Playwright scenario bodies
 
 # auth.type — required. One of:
 #

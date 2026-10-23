@@ -20,6 +20,8 @@
       "@mp/ai/*": ["libs/ai/src/*"],
       "@mp/auth": ["libs/auth/src/index.ts"],
       "@mp/auth/*": ["libs/auth/src/*"],
+      "@mp/db": ["libs/db/src/index.ts"],
+      "@mp/db/*": ["libs/db/src/*"],
       "@mp/observability": ["libs/observability/src/index.ts"],
       "@mp/observability/*": ["libs/observability/src/*"],
       "@mp/shared": ["libs/shared/src/index.ts"],
@@ -32,7 +34,8 @@
       "@mp/token-storage": ["libs/token-storage/src/index.ts"],
       "@mp/token-storage/*": ["libs/token-storage/src/*"],
       "@mp/ui": ["libs/ui/src/index.ts"],
-      "@mp/ui/*": ["libs/ui/src/*"]
+      "@mp/ui/*": ["libs/ui/src/*"],
+      "task-e2e": ["./libs/task-e2e/src/index.ts"]
     }
   }
 }

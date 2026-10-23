@@ -51,7 +51,7 @@ export type {
 export { DevSetupPanel } from "./components/dev/DevSetupPanel";
 
 // ── Common ────────────────────────────────────────────────────────────────
-export type { ADFMark, ADFNode } from "./components/common/AdfRenderer";
+export type { AdfAttachment, ADFMark, ADFNode } from "./components/common/AdfRenderer";
 export { AdfRenderer } from "./components/common/AdfRenderer";
 export { EmptyCard, ErrorCard, LoadingCard } from "./components/common/AsyncStateCards";
 
@@ -83,6 +83,7 @@ export { CommentCard } from "./components/tasks/elements/CommentCard";
 export {
   MultiSelectFilter,
   type MultiSelectOption,
+  type MultiSelectOptionGroup,
 } from "./components/tasks/elements/MultiSelectFilter";
 export { PriorityBadge } from "./components/tasks/elements/PriorityBadge";
 export { StatusBadge } from "./components/tasks/elements/StatusBadge";
@@ -123,13 +124,9 @@ export {
 } from "./components/tasks/WorkBreakdownPreviewView";
 
 // ── Task manager layout ────────────────────────────────────────────────────
-export { ProjectPickerSection } from "./components/task-manager/ProjectPickerSection";
 export { TaskListSection } from "./components/task-manager/TaskListSection";
 export { TaskManagerLayout } from "./components/task-manager/TaskManagerLayout";
 export { TaskManagerMainView } from "./components/task-manager/TaskManagerMainView";
-
-// ── Projects ───────────────────────────────────────────────────────────────
-export { ProjectPicker, type ProjectPickerProps } from "./components/projects/ProjectPicker";
 
 // ── Setup ──────────────────────────────────────────────────────────────────
 export {
@@ -165,7 +162,6 @@ export { ProjectSiteCard } from "./components/task-manager/ProjectSiteCard";
 // ── Connection ─────────────────────────────────────────────────────────────
 export { ConnectButton } from "./components/connections/ConnectButton";
 export { ConnectionScreen } from "./components/connections/ConnectionScreen";
-export { ConnectionSite } from "./components/connections/ConnectionSite";
 export { ConnectionStatusBar } from "./components/connections/ConnectionStatusBar";
 export { DisconnectButton } from "./components/connections/DisconnectButton";
 export { SettingsPanel } from "./components/connections/SettingsPanel";
@@ -177,8 +173,10 @@ export { GenericTaskManagerProvider } from "./providers/TaskManagerProvider";
 export { useCompletePlatformSetup } from "./hooks/useCompletePlatformSetup";
 export { usePlatformAssignees } from "./hooks/usePlatformAssignees";
 export {
+  usePlatformAttachmentUrl,
   usePlatformDeleteAttachment,
   usePlatformOpenAttachment,
+  usePlatformUploadAttachments,
 } from "./hooks/usePlatformAttachments";
 export { usePlatformAddComment, usePlatformComments } from "./hooks/usePlatformComments";
 export {
@@ -223,9 +221,21 @@ export { useUpsertPlatformSetup } from "./hooks/useUpsertPlatformSetup";
 export { useUpsertPlatformSetupMappings } from "./hooks/useUpsertPlatformSetupMappings";
 export { useWorkBreakdownDraft } from "./hooks/useWorkBreakdownDraft";
 
+// ── Scope management hooks ─────────────────────────────────────────────────
+export { useAutoSelectSingleScope } from "./hooks/useAutoSelectSingleScope";
+
 // ── Observability hooks ────────────────────────────────────────────────────
 export { useTracking } from "./hooks/useTracking";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
-export { extractUniqueStatuses } from "./helpers/extractUniqueStatuses";
+export {
+  buildStatusOptionGroups,
+  type StatusOption,
+  type StatusOptionGroup,
+} from "./helpers/buildStatusOptionGroups";
 export { formatCommentDate } from "./helpers/formatCommentDate";
+export {
+  extractUniqueStatuses,
+  groupStatusesByWorkflow,
+  type StatusWorkflowGroup,
+} from "./helpers/projectStatuses";

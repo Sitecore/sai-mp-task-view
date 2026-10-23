@@ -1,12 +1,12 @@
 # Data Processing Agreement (DPA) — Reference Document
 
-> **Last updated:** 2026-04-02
+> **Last updated:** 2026-07-08
 
 ---
 
 ## 1. Overview
 
-The Sitecore Marketplace Jira Task View application processes personal data on behalf of its users. This document outlines the data processing activities, sub-processors involved, and references to their respective DPAs.
+The Sitecore Marketplace task management applications process personal data on behalf of its users. This document outlines the data processing activities, sub-processors involved, and references to their respective DPAs for both the Jira (`apps/jira`) and Wrike (`apps/wrike`) integrations.
 
 ---
 
@@ -14,21 +14,24 @@ The Sitecore Marketplace Jira Task View application processes personal data on b
 
 | Role                | Entity                                                 | Description                                                       |
 | ------------------- | ------------------------------------------------------ | ----------------------------------------------------------------- |
-| **Data Controller** | The end user's organization                            | Determines the purposes and means of processing Jira data         |
+| **Data Controller** | The end user's organization                            | Determines the purposes and means of processing platform data     |
 | **Data Processor**  | Processes data on behalf of the Controller via the App |
-| **Sub-processors**  | Atlassian, Supabase, OpenAI, Vercel                    | Third-party services that process data on behalf of the Processor |
+| **Sub-processors**  | Atlassian, Wrike, Microsoft Azure, OpenAI, Vercel      | Third-party services that process data on behalf of the Processor |
 
 ---
 
 ## 3. Processing Activities
 
-| Activity                      | Data Processed                                                | Purpose                                  | Duration                            |
-| ----------------------------- | ------------------------------------------------------------- | ---------------------------------------- | ----------------------------------- |
-| **Jira OAuth authentication** | Jira `accountId`, OAuth tokens                                | Establish and maintain Jira connection   | Until disconnection                 |
-| **Session management**        | Session token, Jira `accountId`                               | Authenticate browser sessions            | 30 days per session                 |
-| **Jira API proxying**         | Jira issue data (titles, descriptions, comments, attachments) | Display and manage Jira tasks in the App | Transient (not stored locally)      |
-| **Webhook processing**        | Issue keys, project keys, event types                         | Real-time UI synchronization             | Stored in DB (see retention policy) |
-| **Audit logging**             | User ID, connection ID, action type                           | Security monitoring and debugging        | Retained with parent connection     |
+| Activity                       | Data Processed                                                | Purpose                                   | Duration                            |
+| ------------------------------ | ------------------------------------------------------------- | ----------------------------------------- | ----------------------------------- |
+| **Jira OAuth authentication**  | Jira `accountId`, OAuth tokens                                | Establish and maintain Jira connection    | Until disconnection                 |
+| **Wrike OAuth authentication** | Wrike contact ID, OAuth tokens, data-centre host              | Establish and maintain Wrike connection   | Until disconnection                 |
+| **Wrike setup & mappings**     | Folder keys, Sitecore site IDs, scope selections              | Onboarding wizard and context-aware scope | Until wipe or hard-delete           |
+| **Session management**         | Session token, platform user ID                               | Authenticate browser sessions             | 7–30 days per session (platform)    |
+| **Jira API proxying**          | Jira issue data (titles, descriptions, comments, attachments) | Display and manage Jira tasks in the App  | Transient (not stored locally)      |
+| **Wrike API proxying**         | Wrike task data (titles, descriptions, comments, attachments) | Display and manage Wrike tasks in the App | Transient (not stored locally)      |
+| **Webhook processing**         | Issue keys, project keys, event types                         | Real-time UI synchronization              | Stored in DB (see retention policy) |
+| **Audit logging**              | User ID, connection ID, action type                           | Security monitoring and debugging         | Retained with parent connection     |
 
 ---
 
@@ -45,17 +48,28 @@ The Sitecore Marketplace Jira Task View application processes personal data on b
 | **Security documentation** | [Atlassian Trust Center](https://www.atlassian.com/trust)                                      |
 | **Certifications**         | SOC 2 Type II, ISO 27001, ISO 27018                                                            |
 
-### 4.2 Supabase
+### 4.1b Wrike
 
-| Property                   | Detail                                                                       |
-| -------------------------- | ---------------------------------------------------------------------------- |
-| **Service**                | PostgreSQL database hosting, Realtime subscriptions                          |
-| **Data processed**         | All database contents: encrypted tokens, sessions, sync logs, webhook events |
-| **Processing location**    | [SUPABASE_REGION — e.g., AWS us-east-1]                                      |
-| **DPA**                    | [Supabase Data Processing Agreement](https://supabase.com/legal/dpa)         |
-| **Security documentation** | [Supabase Security](https://supabase.com/docs/guides/platform/security)      |
-| **Encryption**             | AES-256 at rest (AWS EBS), TLS in transit                                    |
-| **Certifications**         | SOC 2 Type II                                                                |
+| Property                   | Detail                                                                      |
+| -------------------------- | --------------------------------------------------------------------------- |
+| **Service**                | Wrike — work management platform                                            |
+| **Data processed**         | OAuth tokens (for authentication), all Wrike API v4 requests/responses      |
+| **Processing location**    | Global (Wrike data-centre regions per account)                              |
+| **DPA**                    | [Wrike Data Processing Addendum](https://www.wrike.com/legal/trust-center/) |
+| **Security documentation** | [Wrike Trust Center](https://www.wrike.com/security/)                       |
+| **Certifications**         | SOC 2 Type II, ISO 27001                                                    |
+
+### 4.2 Microsoft Azure (PostgreSQL)
+
+| Property                   | Detail                                                                                                                                            |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Service**                | Azure Database for PostgreSQL                                                                                                                     |
+| **Data processed**         | All database contents: encrypted tokens, sessions, sync logs, webhook events                                                                      |
+| **Processing location**    | [AZURE_REGION]                                                                                                                                    |
+| **DPA**                    | [Microsoft Products and Services DPA](https://www.microsoft.com/licensing/docs/view/Microsoft-Products-and-Services-Data-Protection-Addendum-DPA) |
+| **Security documentation** | [Azure PostgreSQL security](https://learn.microsoft.com/azure/postgresql/)                                                                        |
+| **Encryption**             | AES-256 at rest, TLS in transit                                                                                                                   |
+| **Certifications**         | SOC 2 Type II, ISO 27001                                                                                                                          |
 
 ### 4.3 OpenAI (AI integartion is currently disabled)
 
@@ -88,16 +102,15 @@ The following measures are implemented to protect personal data:
 
 ### 5.1 Encryption
 
-- **Application-layer encryption:** Jira OAuth tokens encrypted with AES-256-GCM before database storage ([details](./encryption-at-rest.md))
+- **Application-layer encryption:** Platform OAuth tokens encrypted with AES-256-GCM before database storage ([details](./encryption-at-rest.md))
 - **Infrastructure encryption:** Database storage encrypted at rest (AES-256 via AWS EBS)
 - **Transit encryption:** All data in transit protected by TLS 1.2+
 - **Backup encryption:** Database backups encrypted at rest
 
 ### 5.2 Access Controls
 
-- Server-side only access to Supabase (service role key)
-- Browser client uses limited anon key
-- Row Level Security on applicable tables
+- Server-side only access to Azure PostgreSQL (`DATABASE_URL`)
+- Application-layer encryption of OAuth tokens before insert
 - Environment variables stored in hosting platform's encrypted secrets manager
 
 ### 5.3 Session Security
@@ -119,9 +132,9 @@ The following measures are implemented to protect personal data:
 
 The App provides self-service controls for users to exercise their data rights:
 
-- **Disconnect:** Users can disconnect at any time via the App UI, which deactivates the connection and deletes session data.
-- **Consent revocation:** Users can revoke the App's Jira access via [Atlassian Connected Apps](https://id.atlassian.com/manage-profile/apps).
-- **Formal requests:** Since the App does not collect contact information (no email, no name), formal DSARs should be routed through the Sitecore Marketplace support channel or the Jira site administrator.
+- **Disconnect:** Users can disconnect at any time via the App UI, which deactivates the connection and deletes session data. Wrike users may pass `wipe: true` to remove setup wizard state and site mappings.
+- **Consent revocation:** Jira users can revoke the App's access via [Atlassian Connected Apps](https://id.atlassian.com/manage-profile/apps). Wrike users can revoke the app under **Apps & Integrations** in Wrike.
+- **Formal requests:** Since the App does not collect contact information (no email, no name), formal DSARs should be routed through the Sitecore Marketplace support channel or the platform administrator.
 
 For admin-level data export and full erasure procedures, see the [DSAR Workflow](./dsar-workflow.md).
 

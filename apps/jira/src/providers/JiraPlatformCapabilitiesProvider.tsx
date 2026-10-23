@@ -37,9 +37,11 @@ export const JIRA_CAPABILITIES: PlatformCapabilities = {
   hasComments: true,
   hasSubtasks: true,
   hasStatusTransitions: true,
-  hasAiWorkBreakdown: true,
+  workflowScopedStatusSelection: false,
+  hasAiWorkBreakdown: false,
   hasCommentReplies: true,
   richTextFormat: "adf",
+  dueDateDisplay: "date",
   setupScope: JIRA_SETUP_SCOPE,
 };
 

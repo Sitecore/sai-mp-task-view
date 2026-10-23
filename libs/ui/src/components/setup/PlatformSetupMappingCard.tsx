@@ -10,14 +10,15 @@ import {
 } from "@mp/task-core";
 import { useMemo } from "react";
 
+import { useAutoSelectSingleScope } from "../../hooks/useAutoSelectSingleScope";
 import { usePlatformScopeOptions } from "../../hooks/usePlatformScopeOptions";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
 import { SelectReact } from "../ui/select-react";
 import {
   getSelectedOption,
+  scopeOptionsToSelectOptions,
   toExternalResourceSelectOptions,
-  toProjectSelectOptions,
 } from "./selectOptions";
 
 export type PlatformSetupDraftMapping = {
@@ -61,11 +62,19 @@ function MappingScopeLevelSelect({
 }) {
   const { options, isLoading } = usePlatformScopeOptions(levelId, selections);
   const selected = selections[levelId];
-  const selectOptions = toProjectSelectOptions(
-    options.map((option) => ({ id: option.id, key: option.key, name: option.name })),
-  );
+  const selectOptions = scopeOptionsToSelectOptions(options);
   const selectedOption = getSelectedOption(selectOptions, selected?.key ?? null);
   const parentSelected = !parentLevelId || Boolean(selections[parentLevelId]?.id);
+
+  useAutoSelectSingleScope(
+    options,
+    selected?.key ?? null,
+    (key) => {
+      const match = options.find((item) => item.key === key);
+      onSelect(key, match ? { id: match.id, name: match.name } : undefined);
+    },
+    parentSelected && !isLoading && !selected,
+  );
 
   return (
     <SelectReact

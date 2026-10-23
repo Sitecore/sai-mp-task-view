@@ -21,8 +21,9 @@ capabilities:
   hasCommentReplies: true # @-mention reply via ADF (Jira has no native comment threading)
   hasSubtasks: true
   hasStatusTransitions: true
-  hasAiWorkBreakdown: true
+  hasAiWorkBreakdown: false
   richTextFormat: adf # "adf" | "markdown" | "plain"
+  dueDateDisplay: date # Jira due dates are yyyy-MM-dd (no time)
   hasSites: true # Multi-tenant site selection (e.g. Jira Cloud orgs)
   hasSetupWizard: true # Requires a default Jira project and optional website mappings
 
@@ -56,3 +57,7 @@ auth:
       prompt: consent
     # Each refresh call issues a new refresh token; the previous one is immediately invalidated.
     rotatingRefreshToken: true
+
+e2e:
+  enabled: true
+  concreteImpl: true

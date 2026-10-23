@@ -3,18 +3,22 @@
 import { mdiInformationOutline, mdiRestore, mdiSwapHorizontal } from "@mdi/js";
 import {
   getActiveScopeHeading,
+  getScopeDisplayName,
   getScopeSelection,
   getTaskListScopeLevel,
   getTenantScopeLevels,
+  shouldShowKeyIdentifier,
   usePlatformCapabilities,
   useTaskManager,
 } from "@mp/task-core";
 import { useCallback, useMemo, useState } from "react";
 
+import { useAutoSelectSingleScope } from "../../hooks/useAutoSelectSingleScope";
 import { usePlatformScopeOptions } from "../../hooks/usePlatformScopeOptions";
 import {
+  getProjectKindIcon,
   getSelectedOption,
-  toProjectSelectOptions,
+  scopeOptionsToSelectOptions,
   toSiteSelectOptions,
 } from "../setup/selectOptions";
 import { Button } from "../ui/button";
@@ -29,11 +33,13 @@ export function ActiveScopeCard() {
   const [isEditing, setIsEditing] = useState(false);
   const [editSelections, setEditSelections] = useState<ScopeSelectionsState>({});
 
-  const { setupScope } = usePlatformCapabilities();
+  const { setupScope, taskKeyDisplay = "key" } = usePlatformCapabilities();
 
   const {
+    connected,
     sites,
     sitesLoading,
+    hasMultipleSites,
     selectedSiteId,
     setSelectedSiteId,
     effectiveProjectKey,
@@ -98,8 +104,10 @@ export function ActiveScopeCard() {
     [tenantLevels, setSelectedSiteId, setSelectedProjectKey, sites],
   );
 
+  useAutoSelectSingleScope(sites, selectedSiteId, setSelectedSiteId, !sitesLoading && !isEditing);
+
   // Early return after all hooks.
-  if (!setupScope || !taskListLevel) {
+  if (!connected || !setupScope || !taskListLevel) {
     return null;
   }
 
@@ -112,9 +120,7 @@ export function ActiveScopeCard() {
     ? (parentSelectionsForOptions[taskListLevel.parentLevelId]?.id ?? selectedSiteId ?? undefined)
     : undefined;
 
-  const taskListSelectOptions = toProjectSelectOptions(
-    taskListOptions.map((o) => ({ id: o.id, key: o.key, name: o.name })),
-  );
+  const taskListSelectOptions = scopeOptionsToSelectOptions(taskListOptions);
 
   const handleStartEdit = () => {
     const initial: ScopeSelectionsState = {};
@@ -142,9 +148,23 @@ export function ActiveScopeCard() {
       null)
     : null;
 
+  const scopeDisplayName = getScopeDisplayName(
+    {
+      name: effectiveProject?.name ?? getScopeSelection(setup, taskListLevel.id)?.name,
+      key: effectiveProjectKey,
+    },
+    taskKeyDisplay,
+  );
+  const showScopeKeyBadge = shouldShowKeyIdentifier(taskKeyDisplay) && Boolean(effectiveProjectKey);
+  const scopeIconKind = effectiveProject?.kind;
+  const showScopeIcon = !showScopeKeyBadge && scopeIconKind != null;
+
   return (
     <>
-      <div className="wrapper flex w-full items-center justify-between">
+      <div
+        className="wrapper flex w-full items-center justify-between"
+        data-testid="active-scope-card"
+      >
         <div className="mb-1 w-full space-y-1">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -157,7 +177,7 @@ export function ActiveScopeCard() {
                     <Icon
                       path={mdiInformationOutline}
                       size="inherit"
-                      className="size-[18px]"
+                      className="size-4.5"
                       aria-hidden
                     />
                   </TooltipTrigger>
@@ -178,6 +198,7 @@ export function ActiveScopeCard() {
                     setIsEditing(false);
                   }}
                   aria-label={`Reset to default ${taskListLevel.label.toLowerCase()}`}
+                  data-testid="reset-active-scope"
                 >
                   <Icon path={mdiRestore} size={0.9} colorScheme="inherit" />
                 </Button>
@@ -190,6 +211,7 @@ export function ActiveScopeCard() {
                   onClick={handleStartEdit}
                   aria-label={`Change active ${taskListLevel.label.toLowerCase()}`}
                   className="shrink-0"
+                  data-testid="change-active-scope"
                 >
                   <Icon path={mdiSwapHorizontal} size={1} colorScheme="inherit" />
                 </Button>
@@ -204,7 +226,7 @@ export function ActiveScopeCard() {
                 const siteOptions = toSiteSelectOptions(sites);
                 const selected = getSelectedOption(siteOptions, selectedSiteId);
                 return (
-                  <div key={level.id}>
+                  <div key={level.id} data-testid="active-scope-site-select">
                     <SelectReact
                       options={siteOptions}
                       value={selected}
@@ -219,7 +241,7 @@ export function ActiveScopeCard() {
                   </div>
                 );
               })}
-              <div>
+              <div data-testid="active-scope-project-select">
                 <SelectReact
                   options={taskListSelectOptions}
                   value={getSelectedOption(taskListSelectOptions, effectiveProjectKey)}
@@ -242,19 +264,27 @@ export function ActiveScopeCard() {
             </div>
           ) : (
             <div className="py-2">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-3">
+                {showScopeIcon && (
+                  <div className="flex shrink-0 items-center justify-center rounded-sm border p-1">
+                    <Icon
+                      path={getProjectKindIcon(scopeIconKind)}
+                      colorScheme="inherit"
+                      className="text-body-text size-6"
+                      aria-hidden
+                    />
+                  </div>
+                )}
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex items-center gap-2">
-                    {effectiveProjectKey && (
+                    {showScopeKeyBadge && (
                       <span className="bg-primary-bg text-primary-fg shrink-0 rounded px-2 py-1 text-xs font-bold">
                         {effectiveProjectKey}
                       </span>
                     )}
-                    <p className="text-foreground truncate font-bold">
-                      {effectiveProject?.name ?? effectiveProjectKey ?? "Not selected"}
-                    </p>
+                    <p className="text-foreground truncate font-bold">{scopeDisplayName}</p>
                   </div>
-                  {siteLevel ? (
+                  {siteLevel && hasMultipleSites ? (
                     <div className="mt-0.5 flex items-center">
                       <p className="text-muted-foreground truncate text-sm">
                         {siteDisplayName ?? "Not selected"}

@@ -61,6 +61,8 @@ resolutionTypes:
     firstName: { type: string }
     lastName: { type: string }
     avatarUrl: { type: string }
+    type: { type: string }
+    deleted: { type: boolean }
   WrikeCustomStatus:
     id: { type: string, required: true }
     name: { type: string, required: true }
@@ -213,9 +215,9 @@ entities:
       # Retrieves all comments for a specific task.
       path: /tasks/{taskId}/comments
       queryParams:
-        # plainText=false returns HTML-formatted text; true returns stripped plain text.
-        # Align with richTextFormat in wrike.yaml (currently plain → set true).
-        plainText: true
+        # plainText=false returns HTML-formatted text (needed for @mentions);
+        # true returns stripped plain text. Align with richTextFormat: html.
+        plainText: false
       response:
         envelope: data
         fields:
@@ -240,8 +242,9 @@ entities:
       requestBody:
         taskId: { to: taskId }
         text: { to: text }
-        # Reply (hasCommentReplies): map replyToCommentId → parentId in ServiceAdapter if supported,
-        # or prefix text with @replyToAuthorDisplayName when no native thread API.
+        # Reply (hasCommentReplies): Wrike has no native comment threading.
+        # ServiceAdapter prefixes an HTML @mention (<a rel="CONTACT_ID">@Name</a>)
+        # with plainText=false so Wrike notifies and renders the mention.
         parentId: { to: parentId, nullable: true }
 
   # ── Folders / Projects ───────────────────────────────────────────────────────
@@ -275,8 +278,8 @@ entities:
   # ── Statuses (Workflows) ─────────────────────────────────────────────────────
 
   statuses:
-    # Wrike statuses belong to account-level workflows, not individual folders.
-    # GET /workflows returns all workflows, each containing a customStatuses array.
+    # Custom statuses belong to workflows scoped to a space. Resolve the folder's space,
+    # then GET /spaces/{spaceId}/workflows. Account-level GET /workflows may also apply.
     # PlatformProjectStatuses.statuses maps to WrikeCustomStatus[].
     # The adapter flattens or groups these as needed for the UI status picker.
 

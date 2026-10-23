@@ -16,11 +16,13 @@ capabilities:
   hasParentIssue: true # Tasks can be nested under parent tasks
   hasAttachments: true
   hasComments: true
-  hasCommentReplies: true # Plain-text @-mention prefix on reply (no native threading API)
+  hasCommentReplies: true
   hasSubtasks: true
   hasStatusTransitions: true # Wrike workflows define custom statuses
-  hasAiWorkBreakdown: true
-  richTextFormat: plain # Wrike returns HTML by default; request plainText=true to get stripped text
+  workflowScopedStatusSelection: true # Space workflow statuses for filter/picker; grouped by workflow
+  hasAiWorkBreakdown: false
+  richTextFormat: html # Wrike returns HTML by default; request plainText=true to get stripped text
+  dueDateDisplay: datetime # Wrike dates.due includes time (e.g. 2026-06-10T17:00:00)
   apiStyle: rest # Wrike API v4 is REST (use graphql only for monday.com-style platforms)
   hasSites: false # No Atlassian-style org picker; host URL comes in token response
   hasSetupWizard: true # User selects a default folder/project for the task list
@@ -45,6 +47,7 @@ auth:
       - Default # Basic account + task read
       - wsReadWrite # Create/update tasks, folders, projects
       - amReadOnlyWorkflow # Read custom workflows and statuses
+      - amReadOnlyAccessRole # Read access roles for space permission checks
       # amReadWriteWorkflow is only needed to create/edit workflow definitions themselves,
       # not to update a task's customStatus (which wsReadWrite covers).
     rotatingRefreshToken: true # Wrike invalidates the old refresh token on every refresh
@@ -56,3 +59,7 @@ auth:
     postAuthIdPath: data[0].id
     # Endpoint to revoke the access token on disconnect (POST, bearer auth).
     revokeEndpoint: https://login.wrike.com/oauth2/revoke
+
+e2e:
+  enabled: true
+  concreteImpl: true

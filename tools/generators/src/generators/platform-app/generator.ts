@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 
 import type { Tree } from "@nx/devkit";
 import {
@@ -7,6 +8,7 @@ import {
   generateFiles,
   names,
   offsetFromRoot,
+  readProjectConfiguration,
   updateProjectConfiguration,
 } from "@nx/devkit";
 import { createTwoFilesPatch } from "diff";
@@ -16,6 +18,10 @@ import * as path from "path";
 import prettier from "prettier";
 
 import type { PlatformAppGeneratorSchema } from "./schema";
+
+const require = createRequire(__filename);
+// ejs is a transitive dependency of @nx/devkit (used by generateFiles).
+const ejs = require("ejs") as typeof import("ejs");
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -66,8 +72,10 @@ interface CapabilityMatrix {
     hasCommentReplies?: boolean;
     hasSubtasks?: boolean;
     hasStatusTransitions?: boolean;
+    workflowScopedStatusSelection?: boolean;
     hasAiWorkBreakdown?: boolean;
     richTextFormat?: "adf" | "markdown" | "plain";
+    dueDateDisplay?: "date" | "datetime";
     apiStyle?: "rest" | "graphql";
     hasSites?: boolean;
     hasSetupWizard?: boolean;
@@ -82,6 +90,11 @@ interface CapabilityMatrix {
     }>;
     taskListScopeLevelId: string;
     externalResourceMappings?: boolean;
+  };
+  e2e?: {
+    enabled?: boolean;
+    /** When true, scenario files include full Playwright flows; otherwise stubs call scenarioNotImplemented(). */
+    concreteImpl?: boolean;
   };
   auth?: AuthBlock;
 }
@@ -175,11 +188,21 @@ function validateCapabilityMatrix(
 
     if (
       "richTextFormat" in caps &&
-      !["adf", "markdown", "plain"].includes(caps["richTextFormat"] as string)
+      !["adf", "html", "markdown", "plain"].includes(caps["richTextFormat"] as string)
     ) {
       errors.push({
         path: "capabilities.richTextFormat",
-        message: `Must be one of "adf" | "markdown" | "plain", got: ${JSON.stringify(caps["richTextFormat"])}`,
+        message: `Must be one of "adf" | "html" | "markdown" | "plain", got: ${JSON.stringify(caps["richTextFormat"])}`,
+      });
+    }
+
+    if (
+      "dueDateDisplay" in caps &&
+      !["date", "datetime"].includes(caps["dueDateDisplay"] as string)
+    ) {
+      errors.push({
+        path: "capabilities.dueDateDisplay",
+        message: `Must be one of "date" | "datetime", got: ${JSON.stringify(caps["dueDateDisplay"])}`,
       });
     }
 
@@ -295,6 +318,27 @@ function validateCapabilityMatrix(
     }
   }
 
+  if ("e2e" in obj) {
+    const e2e = obj["e2e"];
+    if (!e2e || typeof e2e !== "object" || Array.isArray(e2e)) {
+      errors.push({ path: "e2e", message: "Must be a mapping object when present" });
+    } else {
+      const e2eRecord = e2e as Record<string, unknown>;
+      if ("enabled" in e2e && typeof e2eRecord["enabled"] !== "boolean") {
+        errors.push({
+          path: "e2e.enabled",
+          message: `Must be a boolean (true or false), got: ${JSON.stringify(e2eRecord["enabled"])}`,
+        });
+      }
+      if ("concreteImpl" in e2e && typeof e2eRecord["concreteImpl"] !== "boolean") {
+        errors.push({
+          path: "e2e.concreteImpl",
+          message: `Must be a boolean (true or false), got: ${JSON.stringify(e2eRecord["concreteImpl"])}`,
+        });
+      }
+    }
+  }
+
   // auth block (optional — validated when present)
   if (obj["auth"] != null) {
     const auth = obj["auth"] as Record<string, unknown>;
@@ -386,13 +430,14 @@ function loadAndResolveMatrix(
 
   const base = loadAndResolveMatrix(basePath, workspaceRoot, true);
 
-  // Deep merge: base caps first, derived caps win; platform and auth are fully from derived
+  // Deep merge: base caps first, derived caps win; platform/auth/e2e are fully from derived if present
   return {
     platform: raw.platform,
     capabilities: { ...base.capabilities, ...raw.capabilities },
     setup: raw.setup ?? base.setup,
     // auth block is taken wholesale from derived; no sub-key merging
     auth: raw.auth ?? base.auth,
+    e2e: raw.e2e ?? base.e2e,
   };
 }
 
@@ -426,12 +471,14 @@ async function formatLikeCapabilitiesProvider(absPath: string, source: string): 
   }
 }
 
-async function printDiff(tree: Tree, projectRoot: string): Promise<void> {
+function changeMatchesProjectRoots(changePath: string, projectRoots: string[]): boolean {
+  return projectRoots.some((root) => changePath === root || changePath.startsWith(`${root}/`));
+}
+
+async function printDiff(tree: Tree, projectRoots: string[]): Promise<void> {
   const changes = tree.listChanges();
 
-  const appChanges = changes.filter(
-    (c) => c.path.startsWith(projectRoot + "/") || c.path === projectRoot,
-  );
+  const appChanges = changes.filter((c) => changeMatchesProjectRoots(c.path, projectRoots));
 
   if (appChanges.length === 0) {
     console.log("\n[dry-run] No changes detected.\n");
@@ -678,6 +725,29 @@ function singularizeEntity(name: string): string {
 
 function cap(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/** Axios response interceptor block — keeps adapter errors as PlatformApiError subclasses. */
+function genAdapterErrorInterceptorBlock(className: string): string {
+  return `
+    this.client.interceptors.response.use(
+      (response: AxiosResponse) => response,
+      async (error: AxiosError) => {
+        // Convert all upstream HTTP errors to ${className}ClientError so platformRoute.ts
+        // can map them to the correct HTTP status instead of returning 500.
+        if (error.response) {
+          const status = error.response.status;
+          const { message, platformCode } = formatPlatformErrorMessage(error.response.data, status);
+          throw new ${className}ClientError(message, status, platformCode);
+        }
+
+        throw new ${className}ClientError(
+          formatPlatformNetworkErrorMessage(error),
+          502,
+          "network_error",
+        );
+      },
+    );`;
 }
 
 /**
@@ -959,8 +1029,13 @@ function genAdapterFromApiYaml(
     : `// TODO: Set the API base path (e.g. "/api/v4"). See capabilities/${platform}.api.yaml → baseUrl.`;
 
   return `import type { PlatformToken } from "@mp/task-core";
-import axios, { type AxiosInstance } from "axios";
+import axios, { type AxiosError, type AxiosInstance, type AxiosResponse } from "axios";
 
+import { ${className}ClientError } from "@/exceptions/${platform}Errors";
+import {
+  formatPlatformErrorMessage,
+  formatPlatformNetworkErrorMessage,
+} from "@/lib/extractPlatformError";
 import type { ${className}HttpAdapter } from "@/platforms/${platform}/${className}HttpAdapter";
 import type {
 ${cleanImports}
@@ -983,7 +1058,7 @@ export class ${className}Adapter implements ${className}HttpAdapter {
   private readonly client: AxiosInstance;
 
   constructor(baseUrl: string) {
-    this.client = axios.create({ baseURL: \`\${baseUrl}\${${constantName}_API_PATH}\` });
+    this.client = axios.create({ baseURL: \`\${baseUrl}\${${constantName}_API_PATH}\` });${genAdapterErrorInterceptorBlock(className)}
   }
 
   private auth(token: PlatformToken) {
@@ -1423,7 +1498,8 @@ export const ${vars.constantName}_CAPABILITIES: PlatformCapabilities = {
   connectionTitle: "${vars.connectionTitle}",
   connectionDescription: "${vars.connectionDescription}",
 ${boolLines}
-  richTextFormat: "${caps.richTextFormat ?? "plain"}",${setupScopeLine}
+  richTextFormat: "${caps.richTextFormat ?? "plain"}",
+  dueDateDisplay: "${caps.dueDateDisplay ?? "date"}",${setupScopeLine}
 };
 
 export function ${vars.className}PlatformCapabilitiesProvider({ children }: { children: ReactNode }) {
@@ -1507,17 +1583,23 @@ function isNxCliDryRun(): boolean {
   );
 }
 
+function isNxCliE2e(): boolean {
+  return process.argv.includes("--e2e") || process.argv.some((arg) => /^--e2e=/u.test(arg));
+}
+
 export default async function generator(tree: Tree, options: PlatformAppGeneratorSchema) {
   const {
     name,
     yamlFile,
     dryRun: dryRunOption = false,
     update = false,
+    e2e: e2eOption = false,
     force = false,
     initialCommit = true,
   } = options;
   /** Nx `nx g ... --dryRun` does not always set `options.dryRun` on the schema; detect the CLI flag too. */
   const dryRun = Boolean(dryRunOption) || isNxCliDryRun();
+  const e2eOnly = Boolean(e2eOption) || isNxCliE2e();
   const projectNames = names(name);
   const projectRoot = `apps/${projectNames.fileName}`;
 
@@ -1531,13 +1613,71 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
   const caps = matrix.capabilities;
   const platform = matrix.platform;
   const auth = matrix.auth;
+  const e2eEnabled = matrix.e2e?.enabled === true;
+  const e2eConcreteImpl = matrix.e2e?.concreteImpl === true;
+  const e2eProjectName = `${projectNames.fileName}-e2e`;
+  const e2eProjectRoot = `apps/${e2eProjectName}`;
 
   // ── Step 2: Detect existing app ────────────────────────────────────────────
   const appExists = tree.exists(projectRoot);
+
+  if (e2eOnly && update) {
+    throw new Error(
+      "Cannot use --e2e with --update.\n\n" +
+        "  --e2e     Scaffold apps/<name>-e2e and wire nx run <name>:e2e (no capabilities provider or route stubs).\n" +
+        "  --update  Sync the main app from YAML (capabilities provider + route stubs).\n",
+    );
+  }
+
+  if (e2eOnly) {
+    if (!e2eEnabled) {
+      throw new Error(
+        `--e2e requires e2e.enabled: true in ${yamlFile}.\n` +
+          "Add:\n\n  e2e:\n    enabled: true\n",
+      );
+    }
+    if (!appExists) {
+      throw new Error(
+        `--e2e requires an existing app at ${projectRoot}. Scaffold the app first, then run with --e2e.`,
+      );
+    }
+
+    const normalizeE2eStr = (s: string) => s.replace(/\s+/g, " ").trim();
+
+    scaffoldE2eProject(tree, {
+      e2eProjectRoot,
+      e2eProjectName,
+      appName: projectNames.fileName,
+      suiteClassName: `${projectNames.className}TaskSuite`,
+      platformDisplay: platform.displayName,
+      connectionTitle: normalizeE2eStr(
+        platform.connectionTitle ?? `Connect to ${platform.displayName}`,
+      ),
+      hasOAuth: !!(auth && auth.type !== "api-key"),
+      platform: platform.name,
+      caps,
+      setup: matrix.setup,
+      concreteImpl: e2eConcreteImpl,
+      offsetFromRoot: offsetFromRoot(e2eProjectRoot),
+      force,
+      dryRun,
+    });
+
+    if (dryRun) {
+      await printDiff(tree, [e2eProjectRoot]);
+      return;
+    }
+
+    await formatFiles(tree);
+    console.log(`[e2e] Scaffolded ${e2eProjectRoot}. Run: nx run ${projectNames.fileName}:e2e`);
+    return;
+  }
+
   if (appExists && !update && !force && !dryRun) {
     throw new Error(
       `App "${projectRoot}" already exists.\n\n` +
         `  --update  Add new route stubs + regenerate capabilities provider, preserve everything else.\n` +
+        `  --e2e     Scaffold apps/<name>-e2e and wire nx run <name>:e2e (requires e2e.enabled: true in YAML).\n` +
         `  --force   Overwrite all scaffold files (⚠ destructive for manual edits).\n` +
         `  --dry-run Preview what would change without writing.\n`,
     );
@@ -1557,6 +1697,7 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
     className: projectNames.className,
     constantName: projectNames.constantName,
     platform: platform.name,
+    platformConstant: platform.name.toUpperCase().replace(/-/g, "_"),
     platformDisplay: platform.displayName,
     connectionTitle: normalizeStr(platform.connectionTitle ?? `Connect to ${platform.displayName}`),
     connectionDescription: normalizeStr(
@@ -1614,6 +1755,14 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
     if (!auth || auth.type === "api-key") {
       const authFailurePath = `${projectRoot}/src/providers/auth-providers/${projectNames.className}AuthFailureProvider.tsx`;
       if (tree.exists(authFailurePath)) tree.delete(authFailurePath);
+      const sessionHelperSpec = `${projectRoot}/src/test/__tests__/helpers/get${projectNames.className}UserIdFromSession.spec.ts`;
+      if (tree.exists(sessionHelperSpec)) tree.delete(sessionHelperSpec);
+    }
+
+    // Refresh route + its unit test only apply to oauth2-refresh platforms.
+    if (auth?.type !== "oauth2-refresh") {
+      const refreshSpec = `${projectRoot}/src/test/__tests__/${projectNames.fileName}/auth-${projectNames.fileName}-refresh.spec.ts`;
+      if (tree.exists(refreshSpec)) tree.delete(refreshSpec);
     }
 
     // Remove the settings panel for platforms that don't have a setup wizard.
@@ -1704,9 +1853,32 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
   }
 
   // ── Step 4: Write conditional API route stubs ───────────────────────────────
-  // writeRouteStub skips existing files — always safe to call, idempotent.
+  // writeRouteStub skips existing files, and rewrites any that still import the
+  // removed supabaseClient module so --update does not leave broken imports.
   const apiBase = `${projectRoot}/src/app/api`;
   const platformSlug = platform.name;
+  const hasExternalResourceMappings =
+    caps.hasSetupWizard === true && (matrix.setup?.externalResourceMappings ?? false);
+
+  const leftoverSupabaseClient = `${projectRoot}/src/lib/supabaseClient.ts`;
+  if (tree.exists(leftoverSupabaseClient)) {
+    tree.delete(leftoverSupabaseClient);
+  }
+
+  // generateFiles does not run on --update, so these template-owned files are
+  // refreshed here only when they still import the deleted supabase client.
+  rewriteTemplateIfSupabaseImport(
+    tree,
+    `${projectRoot}/src/helpers/${projectNames.fileName}UserId.ts`,
+    "src/helpers/__name__UserId.ts__tmpl__",
+    templateVars,
+  );
+  rewriteTemplateIfSupabaseImport(
+    tree,
+    `${projectRoot}/src/services/${projectNames.fileName}Service.ts`,
+    "src/services/__name__Service.ts__tmpl__",
+    templateVars,
+  );
 
   writeRouteStub(
     tree,
@@ -1725,8 +1897,16 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
     );
   }
 
-  // Generate storeConfig.ts — single source of truth for Supabase table/column names.
+  // storeConfig.ts is generated here. tokenStore.ts has a single definition:
+  // files/src/lib/tokenStore.ts__tmpl__ (written by generateFiles on first scaffold).
   writeRouteStub(tree, `${projectRoot}/src/lib/storeConfig.ts`, genStoreConfig(platformSlug));
+  const tokenStorePath = `${projectRoot}/src/lib/tokenStore.ts`;
+  if (!tree.exists(tokenStorePath)) {
+    tree.write(
+      tokenStorePath,
+      renderPlatformTemplate("src/lib/tokenStore.ts__tmpl__", templateVars),
+    );
+  }
 
   // Generate host validator + repair utility for platforms with dynamic data-centre hosts.
   if (auth?.oauth2?.hasDynamicHost) {
@@ -1750,7 +1930,7 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
   writeRouteStub(
     tree,
     `${apiBase}/auth/${platformSlug}/disconnect/route.ts`,
-    genDisconnectRoute(platformSlug),
+    genDisconnectRoute(platformSlug, caps.hasSetupWizard === true),
   );
   writeRouteStub(
     tree,
@@ -1784,6 +1964,16 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
     );
   }
 
+  // Shared Zod schemas used by issues POST (and other validated bodies).
+  writeRouteStub(
+    tree,
+    `${projectRoot}/src/lib/schemas/route-schemas.ts`,
+    fs.readFileSync(
+      path.join(__dirname, "files/src/lib/schemas/route-schemas.ts__tmpl__"),
+      "utf-8",
+    ),
+  );
+
   writeRouteStub(
     tree,
     `${apiBase}/${platformSlug}/projects/route.ts`,
@@ -1795,8 +1985,18 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
     genSelectProjectRoute(platformSlug),
   );
   if (caps.hasSetupWizard) {
-    writeRouteStub(tree, `${apiBase}/setup/route.ts`, genSetupRoute(platformSlug));
-    writeRouteStub(tree, `${apiBase}/setup/mappings/route.ts`, genSetupMappingsRoute(platformSlug));
+    writeRouteStub(
+      tree,
+      `${apiBase}/setup/route.ts`,
+      genSetupRoute(platformSlug, hasExternalResourceMappings),
+    );
+    if (hasExternalResourceMappings) {
+      writeRouteStub(
+        tree,
+        `${apiBase}/setup/mappings/route.ts`,
+        genSetupMappingsRoute(platformSlug),
+      );
+    }
     writeRouteStub(tree, `${apiBase}/setup/complete/route.ts`, genSetupCompleteRoute(platformSlug));
 
     // Generate the complete setup service (DB layer) from the setup YAML block.
@@ -1804,7 +2004,7 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
       writeRouteStub(
         tree,
         `${projectRoot}/src/services/${platformSlug}SetupService.ts`,
-        genSetupService(platformSlug, matrix.setup),
+        genSetupService(platformSlug, matrix.setup, hasExternalResourceMappings),
       );
     }
 
@@ -1820,16 +2020,18 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
       `${hooksBase}/useUpsertSetup.ts`,
       `export { useUpsertPlatformSetup as useUpsertSetup } from "@mp/ui";\n`,
     );
-    writeRouteStub(
-      tree,
-      `${hooksBase}/useSetupMappings.ts`,
-      `export {\n  PLATFORM_SETUP_MAPPINGS_QUERY_KEY as SETUP_MAPPINGS_QUERY_KEY,\n  usePlatformSetupMappings as useSetupMappings,\n} from "@mp/ui";\n`,
-    );
-    writeRouteStub(
-      tree,
-      `${hooksBase}/useUpsertSetupMappings.ts`,
-      `export { useUpsertPlatformSetupMappings as useUpsertSetupMappings } from "@mp/ui";\n`,
-    );
+    if (hasExternalResourceMappings) {
+      writeRouteStub(
+        tree,
+        `${hooksBase}/useSetupMappings.ts`,
+        `export {\n  PLATFORM_SETUP_MAPPINGS_QUERY_KEY as SETUP_MAPPINGS_QUERY_KEY,\n  usePlatformSetupMappings as useSetupMappings,\n} from "@mp/ui";\n`,
+      );
+      writeRouteStub(
+        tree,
+        `${hooksBase}/useUpsertSetupMappings.ts`,
+        `export { useUpsertPlatformSetupMappings as useUpsertSetupMappings } from "@mp/ui";\n`,
+      );
+    }
     writeRouteStub(
       tree,
       `${hooksBase}/useCompleteSetup.ts`,
@@ -1903,6 +2105,11 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
       `${apiBase}/${platformSlug}/attachment/[attachmentId]/route.ts`,
       genAttachmentRoute(platformSlug),
     );
+    writeRouteStub(
+      tree,
+      `${apiBase}/${platformSlug}/issues/[issueIdOrKey]/attachments/route.ts`,
+      genUploadAttachmentsRoute(platformSlug),
+    );
   }
   if (caps.hasAiWorkBreakdown) {
     writeRouteStub(
@@ -1922,6 +2129,10 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
       genWorkbreakdownPublishRoute(platformSlug),
     );
   }
+
+  // Route/auth unit tests — idempotent (skips existing files). Lands on first
+  // scaffold via generateFiles and on --update for apps that predate these stubs.
+  writePlatformRouteTestStubs(tree, projectRoot, templateVars, auth);
 
   // ── Step 5: Register NX project ────────────────────────────────────────────
   if (!appExists || force) {
@@ -2014,7 +2225,11 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
             cwd: "{workspaceRoot}",
           },
         },
+        ...(e2eEnabled
+          ? { e2e: buildMainAppE2eTarget(projectNames.fileName, e2eProjectRoot) }
+          : {}),
       },
+      ...(e2eEnabled ? { implicitDependencies: [e2eProjectName] } : {}),
       tags: [`scope:${projectNames.fileName}`, "type:app"],
     };
 
@@ -2090,17 +2305,17 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
     }
   }
 
-  // ── Step 5d: Generate Supabase migration + update schema.sql ───────────────
+  // ── Step 5d: Append Azure PostgreSQL tables to db/schema.sql ───────────────
   // Only on first scaffold (not --update or --force re-runs that merely regenerate
-  // the capabilities provider). writeRouteStub inside genDatabaseMigration is
-  // idempotent — it skips the migration file if it already exists.
+  // the capabilities provider). Skips if this platform's tables are already present.
   if (!update) {
-    genDatabaseMigration(tree, platformSlug, caps, matrix.setup, auth);
+    genDatabaseSchema(tree, platformSlug, caps, matrix.setup, auth);
   }
 
   // ── Step 6: Dry-run diff output ─────────────────────────────────────────────
+  const dryRunRoots = [projectRoot, ...(e2eEnabled ? [e2eProjectRoot] : [])];
   if (dryRun) {
-    await printDiff(tree, projectRoot);
+    await printDiff(tree, dryRunRoots);
     // Return without calling formatFiles — NX discards the virtual tree on dry-run.
     return;
   }
@@ -2127,16 +2342,277 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
     }
   }
 
+  // ── Step 8: E2E project (when capabilities YAML has e2e.enabled: true) ─────
+  if (e2eEnabled) {
+    scaffoldE2eProject(tree, {
+      e2eProjectRoot,
+      e2eProjectName,
+      appName: projectNames.fileName,
+      suiteClassName: `${projectNames.className}TaskSuite`,
+      platformDisplay: platform.displayName,
+      connectionTitle: templateVars.connectionTitle,
+      hasOAuth: templateVars.hasOAuth,
+      platform: platform.name,
+      caps,
+      setup: matrix.setup,
+      concreteImpl: e2eConcreteImpl,
+      offsetFromRoot: offsetFromRoot(e2eProjectRoot),
+      force,
+      dryRun,
+    });
+  }
+
   if (!appExists && initialCommit) {
-    return () => createInitialAppCommit(tree.root, projectRoot, projectNames.fileName);
+    const commitPaths = [
+      projectRoot,
+      ...(e2eEnabled && tree.exists(e2eProjectRoot) ? [e2eProjectRoot] : []),
+    ];
+    return () => createInitialAppCommit(tree.root, commitPaths, projectNames.fileName);
+  }
+}
+
+interface ScaffoldE2eOptions {
+  e2eProjectRoot: string;
+  e2eProjectName: string;
+  appName: string;
+  suiteClassName: string;
+  platformDisplay: string;
+  connectionTitle: string;
+  hasOAuth: boolean;
+  platform: string;
+  caps: CapabilityMatrix["capabilities"];
+  setup?: CapabilityMatrix["setup"];
+  concreteImpl: boolean;
+  offsetFromRoot: string;
+  force: boolean;
+  dryRun: boolean;
+}
+
+function buildE2eTemplateVars(params: {
+  e2eProjectName: string;
+  appName: string;
+  suiteClassName: string;
+  platformDisplay: string;
+  connectionTitle: string;
+  hasOAuth: boolean;
+  offsetFromRoot: string;
+  platform: string;
+  caps: CapabilityMatrix["capabilities"];
+  setup?: CapabilityMatrix["setup"];
+  concreteImpl: boolean;
+}): Record<string, string | boolean> {
+  const setupScopeLevelIds = params.setup?.scopeLevels?.map((level) => level.id) ?? [];
+  const taskListScopeLevelId = params.setup?.taskListScopeLevelId ?? "project";
+  const taskListScopeLevelLabel =
+    params.setup?.scopeLevels?.find((level) => level.id === taskListScopeLevelId)?.label ??
+    "Project";
+
+  return {
+    tmpl: "",
+    e2eProjectName: params.e2eProjectName,
+    appName: params.appName,
+    suiteClassName: params.suiteClassName,
+    platformDisplay: params.platformDisplay,
+    connectionTitle: params.connectionTitle,
+    hasOAuth: params.hasOAuth,
+    offsetFromRoot: params.offsetFromRoot,
+    platform: params.platform,
+    hasSites: params.caps.hasSites ?? false,
+    hasPlatformLogo: true,
+    hasSetupWizard: params.caps.hasSetupWizard ?? false,
+    hasIssueTypes: params.caps.hasIssueTypes ?? false,
+    hasPriorities: params.caps.hasPriorities ?? false,
+    hasAssignees: params.caps.hasAssignees ?? false,
+    hasDueDate: params.caps.hasDueDate ?? false,
+    hasParentIssue: params.caps.hasParentIssue ?? false,
+    hasComments: params.caps.hasComments ?? false,
+    hasCommentReplies: params.caps.hasCommentReplies ?? false,
+    hasSubtasks: params.caps.hasSubtasks ?? false,
+    hasStatusTransitions: params.caps.hasStatusTransitions ?? false,
+    hasAttachments: params.caps.hasAttachments ?? false,
+    workflowScopedStatusSelection: params.caps.workflowScopedStatusSelection ?? false,
+    hasExternalResourceMappings: params.setup?.externalResourceMappings ?? false,
+    setupScopeLevelIdsJson: JSON.stringify(setupScopeLevelIds),
+    taskListScopeLevelId,
+    taskListScopeLevelLabel,
+    richTextFormat: params.caps.richTextFormat ?? "plain",
+    dueDateDisplay: params.caps.dueDateDisplay ?? "date",
+    concreteImpl: params.concreteImpl,
+  };
+}
+
+function buildMainAppE2eTarget(appName: string, e2eProjectRoot: string) {
+  return {
+    executor: "@nx/playwright:playwright",
+    outputs: [`{workspaceRoot}/dist/.playwright/apps/${appName}`],
+    options: {
+      config: `${e2eProjectRoot}/playwright.config.ts`,
+    },
+  };
+}
+
+interface MainAppProjectJson {
+  implicitDependencies?: string[];
+  targets?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+function patchMainAppProjectJsonForE2e(
+  tree: Tree,
+  opts: { appName: string; e2eProjectName: string; e2eProjectRoot: string },
+): boolean {
+  const projectJsonPath = `apps/${opts.appName}/project.json`;
+  if (!tree.exists(projectJsonPath)) {
+    return false;
+  }
+
+  const config = JSON.parse(tree.read(projectJsonPath, "utf-8") ?? "{}") as MainAppProjectJson;
+  const implicitDependencies = new Set(config.implicitDependencies ?? []);
+  implicitDependencies.add(opts.e2eProjectName);
+
+  const updated: MainAppProjectJson = {
+    ...config,
+    implicitDependencies: [...implicitDependencies],
+    targets: {
+      ...(config.targets ?? {}),
+      e2e: buildMainAppE2eTarget(opts.appName, opts.e2eProjectRoot),
+    },
+  };
+
+  tree.write(projectJsonPath, `${JSON.stringify(updated, null, 2)}\n`);
+  return true;
+}
+
+function scaffoldE2eProject(tree: Tree, opts: ScaffoldE2eOptions): void {
+  const {
+    e2eProjectRoot,
+    e2eProjectName,
+    appName,
+    suiteClassName,
+    platformDisplay,
+    connectionTitle,
+    hasOAuth,
+    platform,
+    caps,
+    setup,
+    concreteImpl,
+    offsetFromRoot: e2eOffsetFromRoot,
+    force,
+    dryRun,
+  } = opts;
+
+  const e2eScaffolded = tree.exists(`${e2eProjectRoot}/playwright.config.ts`);
+  if (e2eScaffolded && !force) {
+    if (!dryRun) {
+      console.log(
+        `[platform-app] E2E project "${e2eProjectRoot}" already scaffolded — skipped (use --force to overwrite).`,
+      );
+    }
+  } else {
+    const e2eTemplateVars = buildE2eTemplateVars({
+      e2eProjectName,
+      appName,
+      suiteClassName,
+      platformDisplay,
+      connectionTitle,
+      hasOAuth,
+      offsetFromRoot: e2eOffsetFromRoot,
+      platform,
+      caps,
+      setup,
+      concreteImpl,
+    });
+
+    generateFiles(tree, path.join(__dirname, "files-e2e"), e2eProjectRoot, e2eTemplateVars);
+  }
+
+  registerE2eLintProject(tree, { e2eProjectRoot, e2eProjectName, appName });
+  wireMainAppE2eTarget(tree, { appName, e2eProjectName, e2eProjectRoot });
+}
+
+function registerE2eLintProject(
+  tree: Tree,
+  opts: { e2eProjectRoot: string; e2eProjectName: string; appName: string },
+): void {
+  const { e2eProjectRoot, e2eProjectName, appName } = opts;
+
+  const e2eProjectConfig = {
+    root: e2eProjectRoot,
+    projectType: "application" as const,
+    sourceRoot: `${e2eProjectRoot}/src`,
+    implicitDependencies: [appName],
+    targets: {
+      lint: {
+        executor: "@nx/eslint:lint",
+        options: {
+          lintFilePatterns: [`${e2eProjectRoot}/**/*.ts`],
+        },
+      },
+    },
+    tags: [`scope:${appName}`, "type:e2e"],
+  };
+
+  let e2eProjectRegistered = false;
+  try {
+    readProjectConfiguration(tree, e2eProjectName);
+    e2eProjectRegistered = true;
+  } catch {
+    e2eProjectRegistered = false;
+  }
+
+  if (e2eProjectRegistered) {
+    updateProjectConfiguration(tree, e2eProjectName, e2eProjectConfig);
+  } else {
+    addProjectConfiguration(tree, e2eProjectName, e2eProjectConfig);
+    ensureEslintConfigIncludesApp(tree, e2eProjectName);
+  }
+}
+
+/** E2E tests live under apps/<app>-e2e; the runnable Nx target stays on the main app. */
+function wireMainAppE2eTarget(
+  tree: Tree,
+  opts: { appName: string; e2eProjectName: string; e2eProjectRoot: string },
+): void {
+  const { appName, e2eProjectName, e2eProjectRoot } = opts;
+  const legacyPlaywrightConfig = `apps/${appName}/playwright.config.ts`;
+
+  if (tree.exists(legacyPlaywrightConfig)) {
+    tree.delete(legacyPlaywrightConfig);
+  }
+
+  let wiredViaNx = false;
+  try {
+    const projectConfig = readProjectConfiguration(tree, appName);
+    const implicitDependencies = new Set(projectConfig.implicitDependencies ?? []);
+    implicitDependencies.add(e2eProjectName);
+
+    updateProjectConfiguration(tree, appName, {
+      ...projectConfig,
+      implicitDependencies: [...implicitDependencies],
+      targets: {
+        ...projectConfig.targets,
+        e2e: buildMainAppE2eTarget(appName, e2eProjectRoot),
+      },
+    });
+    wiredViaNx = true;
+  } catch {
+    // Fall back to patching apps/<app>/project.json directly (e.g. --e2e on existing apps).
+  }
+
+  const wiredViaProjectJson = patchMainAppProjectJsonForE2e(tree, opts);
+
+  if (!wiredViaNx && !wiredViaProjectJson) {
+    console.warn(
+      `[platform-app] Skipped wiring e2e target on "${appName}" — no Nx project config or apps/${appName}/project.json found.`,
+    );
   }
 }
 
 // ── database schema generator ─────────────────────────────────────────────────
 
 /**
- * Generates a Supabase migration file for the platform's core tables and
- * appends the same tables to supabase/schema.sql (the cumulative reference).
+ * Appends the platform's core tables to db/schema.sql (the cumulative Azure
+ * PostgreSQL reference). Does not write per-platform migration files.
  *
  * Tables generated:
  *   <platform>_connections  — always
@@ -2144,7 +2620,7 @@ export default async function generator(tree: Tree, options: PlatformAppGenerato
  *   <platform>_user_setup   — when hasSetupWizard: true
  *   <platform>_site_project_mappings — when setup.externalResourceMappings: true
  */
-function genDatabaseMigration(
+function genDatabaseSchema(
   tree: Tree,
   platform: string,
   caps: CapabilityMatrix["capabilities"],
@@ -2186,6 +2662,9 @@ create table if not exists public.${p}_connections (
 create index if not exists idx_${p}_connections_user_id
   on public.${p}_connections (user_id, status);
 
+comment on table public.${p}_connections is
+  'One row per user representing their ${toPascal(p)} OAuth connection. Tokens are AES-256-GCM encrypted in the app before write.';
+
 create table if not exists public.${p}_sessions (
   id uuid primary key default gen_random_uuid(),
   session_token text unique not null,
@@ -2196,6 +2675,9 @@ create table if not exists public.${p}_sessions (
 
 create index if not exists idx_${p}_sessions_token
   on public.${p}_sessions (session_token);
+
+comment on table public.${p}_sessions is
+  'Maps opaque browser session tokens to ${toPascal(p)} account identifiers.';
 `;
 
   const setupSQL = !hasSetup
@@ -2209,10 +2691,7 @@ create table if not exists public.${p}_user_setup (
   ${p}_site_id text not null,
   ${p}_site_url text not null,
   ${p}_site_name text,
-  default_project_id text not null,
-  default_project_key text not null,
-  default_project_name text,
-  scope_selections jsonb,
+  scope_selections jsonb not null,
   task_list_scope_level_id text default '${taskListLevel}',
   -- NULL = wizard in progress; non-NULL = completed and Task View is accessible.
   setup_completed_at timestamptz,
@@ -2267,32 +2746,30 @@ comment on table public.${p}_site_project_mappings is
   'Maps Sitecore websites to ${toPascal(p)} ${taskListLevel}s for context-aware task management.';
 `;
 
-  const migrationSQL = `-- Scaffold ${toPascal(p)} tables.\n-- Generated by: npx nx g @mp/generators:platform-app ${p}\n\n${coreSQL}${setupSQL}${mappingsSQL}`;
+  // ── Append to db/schema.sql (cumulative Azure PostgreSQL reference) ────────
+  const schemaPath = "db/schema.sql";
+  if (!tree.exists(schemaPath)) {
+    console.warn(
+      `[platform-app] ${schemaPath} not found — skipped appending ${toPascal(p)} tables.`,
+    );
+    return;
+  }
 
-  // ── Write the migration file (idempotent — only on first scaffold) ──────────
-  const timestamp = new Date().toISOString().replace(/\D/g, "").slice(0, 14);
-  const migrationPath = `supabase/migrations/${timestamp}_scaffold_${p}_tables.sql`;
-  writeRouteStub(tree, migrationPath, migrationSQL);
-
-  // ── Append to supabase/schema.sql (cumulative reference) ───────────────────
-  const schemaPath = "supabase/schema.sql";
-  if (tree.exists(schemaPath)) {
-    const schemaContent = tree.read(schemaPath, "utf-8") ?? "";
-    // Only add if this platform's connection table is not already present.
-    if (!schemaContent.includes(`public.${p}_connections`)) {
-      const schemaSectionHeader = `\n-- ── ${toPascal(p)} ${"─".repeat(Math.max(1, 75 - toPascal(p).length))}\n-- Scaffolded by the ${toPascal(p)} app generator.\n-- Migration: ${timestamp}_scaffold_${p}_tables.sql\n\n`;
-      const insertMarker = "-- ── <next platform>";
-      const insertPoint = schemaContent.indexOf(insertMarker);
-      const platformBlock = schemaSectionHeader + coreSQL + setupSQL + mappingsSQL;
-      const updated =
-        insertPoint !== -1
-          ? schemaContent.slice(0, insertPoint) +
-            platformBlock +
-            "\n" +
-            schemaContent.slice(insertPoint)
-          : schemaContent + platformBlock;
-      tree.write(schemaPath, updated);
-    }
+  const schemaContent = tree.read(schemaPath, "utf-8") ?? "";
+  // Only add if this platform's connection table is not already present.
+  if (!schemaContent.includes(`public.${p}_connections`)) {
+    const schemaSectionHeader = `\n-- ── ${toPascal(p)} ${"─".repeat(Math.max(1, 75 - toPascal(p).length))}\n-- Scaffolded by the ${toPascal(p)} app generator.\n\n`;
+    const insertMarker = "-- ── <next platform>";
+    const insertPoint = schemaContent.indexOf(insertMarker);
+    const platformBlock = schemaSectionHeader + coreSQL + setupSQL + mappingsSQL;
+    const updated =
+      insertPoint !== -1
+        ? schemaContent.slice(0, insertPoint) +
+          platformBlock +
+          "\n" +
+          schemaContent.slice(insertPoint)
+        : schemaContent + platformBlock;
+    tree.write(schemaPath, updated);
   }
 }
 
@@ -2307,15 +2784,20 @@ function runGit(workspaceRoot: string, args: string[]) {
   });
 }
 
-function createInitialAppCommit(workspaceRoot: string, projectRoot: string, projectName: string) {
-  const trackedPaths = [
-    projectRoot,
+function createInitialAppCommit(
+  workspaceRoot: string,
+  projectRoots: string[],
+  projectName: string,
+) {
+  const candidatePaths = [
+    ...projectRoots,
     "eslint.config.mjs",
     "tsconfig.base.json",
     "libs/task-core/src/constants/systems.ts",
-    "supabase/migrations/",
-    "supabase/schema.sql",
+    "libs/task-core/src/constants/platformSetupScopes.ts",
+    "db/schema.sql",
   ];
+  const trackedPaths = candidatePaths.filter((p) => fs.existsSync(path.join(workspaceRoot, p)));
   const add = runGit(workspaceRoot, ["add", "--", ...trackedPaths]);
   if (add.status !== 0) {
     console.warn(
@@ -2327,7 +2809,7 @@ function createInitialAppCommit(workspaceRoot: string, projectRoot: string, proj
   const diff = runGit(workspaceRoot, ["diff", "--cached", "--quiet", "--", ...trackedPaths]);
   if (diff.status === 0) {
     console.warn(
-      `[platform-app] Skipped initial commit for ${projectRoot}: no generated changes were staged.`,
+      `[platform-app] Skipped initial commit for ${projectName}: no generated changes were staged.`,
     );
     return;
   }
@@ -2348,35 +2830,136 @@ function createInitialAppCommit(workspaceRoot: string, projectRoot: string, proj
   // Sync working tree back to HEAD so no spurious "modified" files remain.
   runGit(workspaceRoot, ["checkout", "HEAD", "--", ...trackedPaths]);
 
-  console.log(`[platform-app] Created initial commit for ${projectRoot}.`);
+  console.log(`[platform-app] Created initial commit for ${projectName}.`);
+}
+
+function referencesSupabaseClient(content: string): boolean {
+  return content.includes("supabaseClient");
+}
+
+/** Renders a platform-app file template. Single source for files that also ship as __tmpl__. */
+function renderPlatformTemplate(
+  templateRelativePath: string,
+  vars: Record<string, unknown>,
+): string {
+  const templatePath = path.join(__dirname, "files", templateRelativePath);
+  return ejs.render(fs.readFileSync(templatePath, "utf-8"), vars);
 }
 
 /**
- * Writes `content` to `filePath` only if the file does not already exist.
- * This makes all route-stub generation idempotent across re-runs.
+ * On --update, generateFiles does not refresh template-owned files. Rewrite one
+ * when it still imports the deleted supabase client.
+ */
+function rewriteTemplateIfSupabaseImport(
+  tree: Tree,
+  dest: string,
+  templateRelativePath: string,
+  vars: Record<string, unknown>,
+): void {
+  if (!tree.exists(dest)) return;
+  const existing = tree.read(dest, "utf-8") ?? "";
+  if (!referencesSupabaseClient(existing)) return;
+  tree.write(dest, renderPlatformTemplate(templateRelativePath, vars));
+  console.log(`[update] Rewrote ${dest} — it still imported supabaseClient.`);
+}
+
+/**
+ * Writes `content` to `filePath` when the file is missing.
+ * Rewrites an existing file that still imports supabaseClient so --update can
+ * delete that module without leaving broken imports.
  */
 function writeRouteStub(tree: Tree, filePath: string, content: string) {
   if (!tree.exists(filePath)) {
     tree.write(filePath, content);
+    return;
+  }
+  const existing = tree.read(filePath, "utf-8") ?? "";
+  if (referencesSupabaseClient(existing)) {
+    tree.write(filePath, content);
+    console.log(`[update] Rewrote ${filePath} — it still imported supabaseClient.`);
+  }
+}
+
+/**
+ * Renders route/auth unit-test templates into `src/test/__tests__/` when missing.
+ * Mirrors Jira's layout: `src/test/__tests__/<platform>/` + helpers.
+ */
+function writePlatformRouteTestStubs(
+  tree: Tree,
+  projectRoot: string,
+  templateVars: Record<string, unknown>,
+  auth: AuthBlock | undefined,
+): void {
+  const name = String(templateVars["name"]);
+  const className = String(templateVars["className"]);
+  const templatesDir = path.join(__dirname, "files/src/test/__tests__");
+
+  const specs: { template: string; dest: string; include?: boolean }[] = [
+    {
+      template: path.join(templatesDir, "__name__", "__name__-issues-get.spec.ts__tmpl__"),
+      dest: `${projectRoot}/src/test/__tests__/${name}/${name}-issues-get.spec.ts`,
+    },
+    {
+      template: path.join(templatesDir, "__name__", "__name__-issues-post.spec.ts__tmpl__"),
+      dest: `${projectRoot}/src/test/__tests__/${name}/${name}-issues-post.spec.ts`,
+    },
+    {
+      template: path.join(templatesDir, "__name__", "__name__-projects.spec.ts__tmpl__"),
+      dest: `${projectRoot}/src/test/__tests__/${name}/${name}-projects.spec.ts`,
+    },
+    {
+      template: path.join(templatesDir, "__name__", "auth-__name__-status.spec.ts__tmpl__"),
+      dest: `${projectRoot}/src/test/__tests__/${name}/auth-${name}-status.spec.ts`,
+    },
+    {
+      template: path.join(templatesDir, "__name__", "auth-__name__-refresh.spec.ts__tmpl__"),
+      dest: `${projectRoot}/src/test/__tests__/${name}/auth-${name}-refresh.spec.ts`,
+      include: auth?.type === "oauth2-refresh",
+    },
+    {
+      template: path.join(templatesDir, "__name__", "auth-negative.spec.ts__tmpl__"),
+      dest: `${projectRoot}/src/test/__tests__/${name}/auth-negative.spec.ts`,
+    },
+    {
+      template: path.join(
+        templatesDir,
+        "helpers",
+        "get__className__UserIdFromSession.spec.ts__tmpl__",
+      ),
+      dest: `${projectRoot}/src/test/__tests__/helpers/get${className}UserIdFromSession.spec.ts`,
+      include: !!(auth && auth.type !== "api-key"),
+    },
+  ];
+
+  for (const { template, dest, include } of specs) {
+    if (include === false) continue;
+    if (!fs.existsSync(template)) {
+      console.warn(`[platform-app] Missing route-test template: ${template}`);
+      continue;
+    }
+    const rendered = ejs.render(fs.readFileSync(template, "utf-8"), templateVars);
+    writeRouteStub(tree, dest, rendered);
   }
 }
 
 // ── new platform-specific file generators ─────────────────────────────────────
 
-/** Generates src/lib/storeConfig.ts — single source of truth for Supabase table/column names. */
+/** Generates src/lib/storeConfig.ts — PostgresTokenStore table/column names. */
 function genStoreConfig(platform: string): string {
   const UPPER = platform.toUpperCase().replace(/-/g, "_");
-  return `/**
- * Shared SupabaseTokenStore table/column configuration for the ${toPascal(platform)} app.
+  return `import type { TokenStoreConfig } from "@mp/token-storage";
+
+/**
+ * Shared PostgresTokenStore table/column configuration for the ${toPascal(platform)} app.
  * Consumed by all auth routes and the repair utility so table names stay in one place.
  */
-export const ${UPPER}_STORE_CONFIG = {
+export const ${UPPER}_STORE_CONFIG: TokenStoreConfig = {
   connectionsTable: "${platform}_connections",
   sessionsTable: "${platform}_sessions",
   siteColumn: "${platform}_site",
   projectColumn: "${platform}_project",
   accountIdColumn: "${platform}_account_id",
-} as const;
+};
 `;
 }
 
@@ -2449,11 +3032,9 @@ function genRepairPlatformSite(platform: string, auth: AuthBlock): string {
       ? (auth.oauth2?.tokenUrl ?? `https://TODO_${UPPER}_TOKEN_URL`)
       : `https://TODO_${UPPER}_TOKEN_URL`;
   return `import type { ConnectionRecord } from "@mp/token-storage";
-import { SupabaseTokenStore } from "@mp/token-storage";
 
 import { env } from "@/lib/config";
-import { ${UPPER}_STORE_CONFIG } from "@/lib/storeConfig";
-import { createSupabaseServerClient } from "@/lib/supabaseClient";
+import { create${C}TokenStore } from "@/lib/tokenStore";
 import { normalize${C}Host, ${UPPER}_MISSING_HOST_MESSAGE } from "@/lib/${platform}Host";
 
 const ${UPPER}_TOKEN_URL = "${tokenUrl}";
@@ -2502,7 +3083,7 @@ export async function repair${C}PlatformSite(
     ? new Date(Date.now() + tokenData.expires_in * 1000).toISOString()
     : connection.token.expiry;
 
-  const store = new SupabaseTokenStore(createSupabaseServerClient(), ${UPPER}_STORE_CONFIG);
+  const store = create${C}TokenStore();
   await store.saveConnection({
     userId,
     platformSite,
@@ -2521,41 +3102,141 @@ export async function repair${C}PlatformSite(
 }
 
 /**
- * Generates src/services/<platform>SetupService.ts — the full Supabase database layer
- * for user setup records. Only emitted when capabilities.hasSetupWizard is true.
+ * Generates src/services/<platform>SetupService.ts — Azure PostgreSQL setup CRUD
+ * via query() from @mp/db. Only emitted when capabilities.hasSetupWizard is true.
+ * Mapping helpers are emitted only when setup.externalResourceMappings is true.
  * Developers complete the TODO for connection-specific validation (e.g. SSRF host check).
  */
-function genSetupService(platform: string, setup: NonNullable<CapabilityMatrix["setup"]>): string {
+function genSetupService(
+  platform: string,
+  setup: NonNullable<CapabilityMatrix["setup"]>,
+  hasMappings: boolean,
+): string {
   const C = toPascal(platform);
   const UPPER = platform.toUpperCase().replace(/-/g, "_");
   const taskListLevel = setup.taskListScopeLevelId;
-
-  return `import type {
-  PlatformScopeSelection,
-  PlatformSetupMapping,
-  PlatformSetupRecord,
+  const mappingTypeImports = hasMappings
+    ? `  PlatformSetupMapping,
   UpsertPlatformSetupMappingItem,
+`
+    : "";
+  const wipeMappings = hasMappings
+    ? `  try {
+    await query(\`delete from ${platform}_site_project_mappings where user_id = $1\`, [userId]);
+  } catch (err) {
+    throw new Error(\`Failed to delete ${C} setup mappings: \${dbErrorMessage(err)}\`);
+  }
+`
+    : "";
+  const mappingsSection = hasMappings
+    ? `
+const mapMappingRow = (row: Record<string, unknown>): PlatformSetupMapping => ({
+  id: String(row["id"]),
+  userId: String(row["user_id"]),
+  connectionId: String(row["${platform}_connection_id"]),
+  externalResourceId: String(row["sai_site_id"]),
+  externalResourceName: (row["sai_site_name"] as string | null) ?? null,
+  siteId: (row["${platform}_site_id"] as string | null) ?? null,
+  siteUrl: (row["${platform}_site_url"] as string | null) ?? null,
+  siteName: (row["${platform}_site_name"] as string | null) ?? null,
+  projectId: String(row["${platform}_project_id"]),
+  projectKey: String(row["${platform}_project_key"]),
+  projectName: (row["${platform}_project_name"] as string | null) ?? null,
+  createdAt: toIsoString(row["created_at"]),
+  updatedAt: toIsoString(row["updated_at"]),
+});
+
+export const getUserSetupMappings = async (userId: UserId): Promise<PlatformSetupMapping[]> => {
+  try {
+    const { rows } = await query<Record<string, unknown>>(
+      \`select * from ${platform}_site_project_mappings where user_id = $1 order by created_at asc\`,
+      [userId],
+    );
+    return rows.map((row) => mapMappingRow(row));
+  } catch (err) {
+    throw new Error(\`Failed to fetch setup mappings: \${dbErrorMessage(err)}\`);
+  }
+};
+
+export const upsertUserSetupMappings = async (
+  userId: UserId,
+  connectionId: string,
+  mappings: UpsertPlatformSetupMappingItem[],
+): Promise<PlatformSetupMapping[]> => {
+  const connection = await getUserConnection(userId);
+
+  try {
+    await query(\`delete from ${platform}_site_project_mappings where user_id = $1\`, [userId]);
+  } catch (err) {
+    throw new Error(\`Failed to clear existing mappings: \${dbErrorMessage(err)}\`);
+  }
+
+  if (mappings.length === 0) return [];
+
+  const values: unknown[] = [];
+  const placeholders = mappings.map((m, index) => {
+    const offset = index * 10;
+    values.push(
+      userId,
+      connectionId,
+      m.externalResourceId,
+      m.externalResourceName ?? null,
+      m.siteId || connection.platformSite,
+      m.siteUrl || connection.platformSite,
+      m.siteName ?? null,
+      m.projectId,
+      m.projectKey,
+      m.projectName ?? null,
+    );
+    return \`($\${offset + 1}, $\${offset + 2}, $\${offset + 3}, $\${offset + 4}, $\${offset + 5}, $\${offset + 6}, $\${offset + 7}, $\${offset + 8}, $\${offset + 9}, $\${offset + 10})\`;
+  });
+
+  try {
+    const { rows } = await query<Record<string, unknown>>(
+      \`insert into ${platform}_site_project_mappings (
+         user_id, ${platform}_connection_id, sai_site_id, sai_site_name,
+         ${platform}_site_id, ${platform}_site_url, ${platform}_site_name,
+         ${platform}_project_id, ${platform}_project_key, ${platform}_project_name
+       ) values \${placeholders.join(", ")}
+       returning *\`,
+      values,
+    );
+    return rows.map((row) => mapMappingRow(row));
+  } catch (err) {
+    throw new Error(\`Failed to insert mappings: \${dbErrorMessage(err)}\`);
+  }
+};
+`
+    : "";
+
+  return `import { query } from "@mp/db";
+import type {
+  PlatformScopeSelection,
+${mappingTypeImports}  PlatformSetupRecord,
   UpsertPlatformSetupPayload,
 } from "@mp/task-core";
 
-import { createSupabaseServerClient } from "@/lib/supabaseClient";
+import { create${C}TokenStore } from "@/lib/tokenStore";
 
 export type UserId = string;
 
 const ${UPPER}_TASK_LIST_LEVEL = "${taskListLevel}";
 
-function buildScopeSelectionsFromLegacy(
-  row: Record<string, unknown>,
-): Record<string, PlatformScopeSelection> {
-  const key = String(row["default_project_key"] ?? "");
-  if (!key) return {};
-  return {
-    [${UPPER}_TASK_LIST_LEVEL]: {
-      id: String(row["default_project_id"] ?? key),
-      key,
-      name: (row["default_project_name"] as string | null) ?? key,
-    },
-  };
+function dbErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : "Unknown error";
+}
+
+function toIsoString(value: unknown): string {
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
+}
+
+function toIsoStringOrNull(value: unknown): string | null {
+  if (value == null) return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  }
+  return String(value);
 }
 
 const mapSetupRow = (row: Record<string, unknown>): PlatformSetupRecord => {
@@ -2563,7 +3244,7 @@ const mapSetupRow = (row: Record<string, unknown>): PlatformSetupRecord => {
   const scopeSelections: Record<string, PlatformScopeSelection> =
     raw && typeof raw === "object" && !Array.isArray(raw)
       ? (raw as Record<string, PlatformScopeSelection>)
-      : buildScopeSelectionsFromLegacy(row);
+      : {};
 
   const leaf = scopeSelections[${UPPER}_TASK_LIST_LEVEL];
 
@@ -2577,53 +3258,23 @@ const mapSetupRow = (row: Record<string, unknown>): PlatformSetupRecord => {
     siteId: String(row["${platform}_site_id"] ?? ""),
     siteUrl: String(row["${platform}_site_url"] ?? ""),
     siteName: (row["${platform}_site_name"] as string | null) ?? null,
-    defaultProjectId: leaf?.id ?? String(row["default_project_id"] ?? ""),
-    defaultProjectKey: leaf?.key ?? String(row["default_project_key"] ?? ""),
-    defaultProjectName:
-      leaf?.name ?? (row["default_project_name"] as string | null) ?? null,
-    setupCompletedAt: (row["setup_completed_at"] as string | null) ?? null,
-    createdAt: String(row["created_at"]),
-    updatedAt: String(row["updated_at"]),
+    defaultProjectId: leaf?.id ?? "",
+    defaultProjectKey: leaf?.key ?? "",
+    defaultProjectName: leaf?.name ?? null,
+    setupCompletedAt: toIsoStringOrNull(row["setup_completed_at"]),
+    createdAt: toIsoString(row["created_at"]),
+    updatedAt: toIsoString(row["updated_at"]),
   };
 };
 
-const mapMappingRow = (row: Record<string, unknown>): PlatformSetupMapping => ({
-  id: String(row["id"]),
-  userId: String(row["user_id"]),
-  connectionId: String(row["${platform}_connection_id"]),
-  externalResourceId: String(row["sai_site_id"]),
-  externalResourceName: (row["sai_site_name"] as string | null) ?? null,
-  siteId: (row["${platform}_site_id"] as string | null) ?? null,
-  siteUrl: (row["${platform}_site_url"] as string | null) ?? null,
-  siteName: (row["${platform}_site_name"] as string | null) ?? null,
-  projectId: String(row["${platform}_project_id"]),
-  projectKey: String(row["${platform}_project_key"]),
-  projectName: (row["${platform}_project_name"] as string | null) ?? null,
-  createdAt: String(row["created_at"]),
-  updatedAt: String(row["updated_at"]),
-});
-
 export const hasUserConnection = async (userId: UserId): Promise<boolean> => {
-  const supabase = createSupabaseServerClient();
-  const { data, error } = await supabase
-    .from("${platform}_connections")
-    .select("id")
-    .eq("user_id", userId)
-    .eq("status", "active")
-    .maybeSingle();
-  return !error && !!data;
+  const connection = await create${C}TokenStore().getConnection(userId);
+  return connection !== null;
 };
 
 export const getUserConnection = async (userId: UserId) => {
-  const supabase = createSupabaseServerClient();
-  const { data, error } = await supabase
-    .from("${platform}_connections")
-    .select("id, ${platform}_site, ${platform}_project")
-    .eq("user_id", userId)
-    .eq("status", "active")
-    .single();
-
-  if (error || !data) {
+  const connection = await create${C}TokenStore().getConnection(userId);
+  if (!connection) {
     throw new Error("No active ${C} connection found for user.");
   }
 
@@ -2631,21 +3282,23 @@ export const getUserConnection = async (userId: UserId) => {
   // validate the stored site here with isPlaceholder${C}Site() and throw if missing.
 
   return {
-    connectionId: String(data.id),
-    platformSite: String((data as Record<string, unknown>)["${platform}_site"] ?? ""),
-    platformProject: String((data as Record<string, unknown>)["${platform}_project"] ?? ""),
+    connectionId: connection.connectionId,
+    platformSite: connection.platformSite,
+    platformProject: connection.platformProject,
   };
 };
 
 export const getUserSetup = async (userId: UserId): Promise<PlatformSetupRecord | null> => {
-  const supabase = createSupabaseServerClient();
-  const { data, error } = await supabase
-    .from("${platform}_user_setup")
-    .select("*")
-    .eq("user_id", userId)
-    .maybeSingle();
-  if (error) throw new Error(\`Failed to fetch setup: \${error.message}\`);
-  return data ? mapSetupRow(data as Record<string, unknown>) : null;
+  try {
+    const { rows } = await query<Record<string, unknown>>(
+      \`select * from ${platform}_user_setup where user_id = $1 limit 1\`,
+      [userId],
+    );
+    const data = rows[0] ?? null;
+    return data ? mapSetupRow(data) : null;
+  } catch (err) {
+    throw new Error(\`Failed to fetch setup: \${dbErrorMessage(err)}\`);
+  }
 };
 
 export const upsertUserSetup = async (
@@ -2653,7 +3306,6 @@ export const upsertUserSetup = async (
   connectionId: string,
   params: UpsertPlatformSetupPayload,
 ): Promise<PlatformSetupRecord> => {
-  const supabase = createSupabaseServerClient();
   const taskListScopeLevelId = params.taskListScopeLevelId ?? ${UPPER}_TASK_LIST_LEVEL;
   const scopeSelections = params.scopeSelections ?? {};
 
@@ -2664,97 +3316,68 @@ export const upsertUserSetup = async (
 
   const connection = await getUserConnection(userId);
 
-  const { data, error } = await supabase
-    .from("${platform}_user_setup")
-    .upsert(
-      {
-        user_id: userId,
-        ${platform}_connection_id: connectionId,
-        ${platform}_site_id: connection.platformSite,
-        ${platform}_site_url: connection.platformSite,
-        ${platform}_site_name: null,
-        default_project_id: leaf.id,
-        default_project_key: leaf.key,
-        default_project_name: leaf.name ?? null,
-        scope_selections: scopeSelections,
-        task_list_scope_level_id: taskListScopeLevelId,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "user_id" },
-    )
-    .select()
-    .single();
-
-  if (error || !data) {
-    throw new Error(\`Failed to upsert setup: \${error?.message ?? "Unknown error"}\`);
+  let data: Record<string, unknown> | undefined;
+  try {
+    const { rows } = await query<Record<string, unknown>>(
+      \`insert into ${platform}_user_setup (
+         user_id, ${platform}_connection_id, ${platform}_site_id, ${platform}_site_url, ${platform}_site_name,
+         scope_selections, task_list_scope_level_id, updated_at
+       )
+       values ($1, $2, $3, $4, $5, $6::jsonb, $7, now())
+       on conflict (user_id) do update set
+         ${platform}_connection_id = excluded.${platform}_connection_id,
+         ${platform}_site_id = excluded.${platform}_site_id,
+         ${platform}_site_url = excluded.${platform}_site_url,
+         ${platform}_site_name = excluded.${platform}_site_name,
+         scope_selections = excluded.scope_selections,
+         task_list_scope_level_id = excluded.task_list_scope_level_id,
+         updated_at = now()
+       returning *\`,
+      [
+        userId,
+        connectionId,
+        connection.platformSite,
+        connection.platformSite,
+        null,
+        JSON.stringify(scopeSelections),
+        taskListScopeLevelId,
+      ],
+    );
+    data = rows[0];
+  } catch (err) {
+    throw new Error(\`Failed to upsert setup: \${dbErrorMessage(err)}\`);
+  }
+  if (!data) {
+    throw new Error("Failed to upsert setup: Unknown error");
   }
 
-  await supabase
-    .from("${platform}_connections")
-    .update({ ${platform}_project: leaf.key, updated_at: new Date().toISOString() })
-    .eq("user_id", userId)
-    .eq("status", "active");
+  await create${C}TokenStore().updateProject(userId, leaf.key);
 
-  return mapSetupRow(data as Record<string, unknown>);
+  return mapSetupRow(data);
 };
 
 export const completeUserSetup = async (userId: UserId): Promise<void> => {
-  const supabase = createSupabaseServerClient();
-  const { error } = await supabase
-    .from("${platform}_user_setup")
-    .update({ setup_completed_at: new Date().toISOString(), updated_at: new Date().toISOString() })
-    .eq("user_id", userId);
-  if (error) throw new Error(\`Failed to complete setup: \${error.message}\`);
+  try {
+    await query(
+      \`update ${platform}_user_setup
+       set setup_completed_at = now(), updated_at = now()
+       where user_id = $1\`,
+      [userId],
+    );
+  } catch (err) {
+    throw new Error(\`Failed to complete setup: \${dbErrorMessage(err)}\`);
+  }
 };
 
-export const getUserSetupMappings = async (userId: UserId): Promise<PlatformSetupMapping[]> => {
-  const supabase = createSupabaseServerClient();
-  const { data, error } = await supabase
-    .from("${platform}_site_project_mappings")
-    .select("*")
-    .eq("user_id", userId)
-    .order("created_at", { ascending: true });
-  if (error) throw new Error(\`Failed to fetch setup mappings: \${error.message}\`);
-  return (data ?? []).map((row) => mapMappingRow(row as Record<string, unknown>));
+/** Deletes the user's ${C} setup config${hasMappings ? " and website-to-scope mappings" : ""}. */
+export const disconnectAndWipeUser${C} = async (userId: UserId): Promise<void> => {
+${wipeMappings}  try {
+    await query(\`delete from ${platform}_user_setup where user_id = $1\`, [userId]);
+  } catch (err) {
+    throw new Error(\`Failed to delete ${C} setup: \${dbErrorMessage(err)}\`);
+  }
 };
-
-export const upsertUserSetupMappings = async (
-  userId: UserId,
-  connectionId: string,
-  mappings: UpsertPlatformSetupMappingItem[],
-): Promise<PlatformSetupMapping[]> => {
-  const supabase = createSupabaseServerClient();
-  const connection = await getUserConnection(userId);
-
-  const { error: deleteError } = await supabase
-    .from("${platform}_site_project_mappings")
-    .delete()
-    .eq("user_id", userId);
-  if (deleteError) throw new Error(\`Failed to clear existing mappings: \${deleteError.message}\`);
-
-  if (mappings.length === 0) return [];
-
-  const rows = mappings.map((m) => ({
-    user_id: userId,
-    ${platform}_connection_id: connectionId,
-    sai_site_id: m.externalResourceId,
-    sai_site_name: m.externalResourceName ?? null,
-    ${platform}_site_id: m.siteId ?? connection.platformSite,
-    ${platform}_site_url: m.siteUrl ?? connection.platformSite,
-    ${platform}_site_name: m.siteName ?? null,
-    ${platform}_project_id: m.projectId,
-    ${platform}_project_key: m.projectKey,
-    ${platform}_project_name: m.projectName ?? null,
-  }));
-
-  const { data, error } = await supabase
-    .from("${platform}_site_project_mappings")
-    .insert(rows)
-    .select();
-  if (error) throw new Error(\`Failed to insert mappings: \${error.message}\`);
-  return (data ?? []).map((row) => mapMappingRow(row as Record<string, unknown>));
-};
-`;
+${mappingsSection}`;
 }
 
 // ── route stub generators ─────────────────────────────────────────────────────
@@ -2766,10 +3389,8 @@ function genEnvConfigFile(
 ): string {
   const UPPER = platform.toUpperCase().replace(/-/g, "_");
   const lines = [
-    "  // Supabase",
-    "  NEXT_PUBLIC_SUPABASE_URL: z.string().url(),",
-    "  NEXT_PUBLIC_SUPABASE_ANON_KEY: z.string().min(1),",
-    "  SUPABASE_SERVICE_ROLE_KEY: z.string().min(1),",
+    "  // ── Azure PostgreSQL ────────────────────────────────────────────────────",
+    "  DATABASE_URL: z.string().min(1),",
     "",
   ];
 
@@ -2794,6 +3415,9 @@ function genEnvConfigFile(
   lines.push(
     `  // ${toPascal(platform)} webhooks (optional)`,
     `  ${UPPER}_WEBHOOK_SECRET: z.string().min(16).optional(),`,
+    "",
+    "  // Azure Web PubSub (optional — real-time push; falls back to polling when absent)",
+    "  AZURE_WEBPUBSUB_CONNECTION_STRING: z.string().min(1).optional(),",
     "",
   );
 
@@ -2827,10 +3451,9 @@ function genEnvExampleFile(
   const UPPER = platform.toUpperCase().replace(/-/g, "_");
   const pascal = toPascal(platform);
   const lines: string[] = [
-    `# ── Supabase ${"─".repeat(75 - 12)}`,
-    `NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co`,
-    `NEXT_PUBLIC_SUPABASE_ANON_KEY=<anon-key>`,
-    `SUPABASE_SERVICE_ROLE_KEY=<service-role-key>`,
+    `# ── Azure PostgreSQL ${"─".repeat(75 - 20)}`,
+    `# Server-only. Do not prefix with NEXT_PUBLIC_ — the browser must never see this.`,
+    `DATABASE_URL=postgresql://app_user:<password>@<host>.postgres.database.azure.com:5432/<db>?sslmode=require`,
     ``,
   ];
 
@@ -2865,6 +3488,15 @@ function genEnvExampleFile(
     );
   }
 
+  lines.push(
+    `# ── Azure Web PubSub (optional) ${"─".repeat(75 - 33)}`,
+    `# Enables real-time browser notification when ${pascal} webhook events arrive.`,
+    `# Without this, UI refresh falls back to polling /api/${platform}/sync-signal.`,
+    `# Find the connection string in the Azure portal under your Web PubSub resource → Keys.`,
+    `# AZURE_WEBPUBSUB_CONNECTION_STRING=Endpoint=https://<name>.webpubsub.azure.com;AccessKey=<key>;Version=1.0;`,
+    ``,
+  );
+
   if (caps.hasAiWorkBreakdown) {
     lines.push(
       `# ── AI work breakdown (optional) ${"─".repeat(75 - 33)}`,
@@ -2881,19 +3513,8 @@ function genEnvExampleFile(
 
 function genAuthStrategyFile(platform: string, auth: AuthBlock): string {
   const UPPER = platform.toUpperCase().replace(/-/g, "_");
-
-  // Platform-specific table/column names emitted inline so a new platform's
-  // DB schema is immediately obvious and doesn't silently fall back to Jira defaults.
-  const tokenStoreBlock = `new SupabaseTokenStore(
-    createClient(env.NEXT_PUBLIC_SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY),
-    {
-      connectionsTable: "${platform}_connections",
-      sessionsTable: "${platform}_sessions",
-      siteColumn: "${platform}_site",
-      projectColumn: "${platform}_project",
-      accountIdColumn: "${platform}_account_id",
-    },
-  )`;
+  const C = toPascal(platform);
+  const tokenStoreBlock = `create${C}TokenStore()`;
 
   if (auth.type === "oauth2-refresh" || auth.type === "oauth2-static") {
     const o2 = auth.oauth2!;
@@ -2915,10 +3536,9 @@ function genAuthStrategyFile(platform: string, auth: AuthBlock): string {
       : "";
 
     return `import { createAuthStrategy } from "@mp/auth";
-import { SupabaseTokenStore } from "@mp/token-storage";
-import { createClient } from "@supabase/supabase-js";
 
 import { env } from "./config";
+import { create${C}TokenStore } from "./tokenStore";
 
 export const authStrategy = createAuthStrategy({
   type: "${auth.type}",
@@ -2938,10 +3558,9 @@ export const authStrategy = createAuthStrategy({
   if (auth.type === "oauth1") {
     const o1 = auth.oauth1!;
     return `import { createAuthStrategy } from "@mp/auth";
-import { SupabaseTokenStore } from "@mp/token-storage";
-import { createClient } from "@supabase/supabase-js";
 
 import { env } from "./config";
+import { create${C}TokenStore } from "./tokenStore";
 
 export const authStrategy = createAuthStrategy({
   type: "oauth1",
@@ -2961,10 +3580,9 @@ export const authStrategy = createAuthStrategy({
 
   // api-key
   return `import { createAuthStrategy } from "@mp/auth";
-import { SupabaseTokenStore } from "@mp/token-storage";
-import { createClient } from "@supabase/supabase-js";
 
 import { env } from "./config";
+import { create${C}TokenStore } from "./tokenStore";
 
 export const authStrategy = createAuthStrategy({
   type: "api-key",
@@ -2988,24 +3606,46 @@ export async function GET(request: NextRequest) {
 `;
 }
 
-function genDisconnectRoute(platform: string) {
+function genDisconnectRoute(platform: string, hasSetupWizard = false) {
   const C = toPascal(platform);
-  return `import { SupabaseTokenStore } from "@mp/token-storage";
-import { type NextRequest, NextResponse } from "next/server";
+  const wipeImport = hasSetupWizard
+    ? `\nimport { disconnectAndWipeUser${C} } from "@/services/${platform}SetupService";`
+    : "";
+  const wipeBlock = hasSetupWizard
+    ? `
+  let wipe = false;
+  try {
+    const body = (await request.json()) as { wipe?: boolean };
+    wipe = body?.wipe === true;
+  } catch {
+    // Body is optional.
+  }
+
+  if (userId) {
+    await authStrategy.revoke(userId);
+    const store = create${C}TokenStore();
+    await store.deleteSessionsForUser(userId);
+    if (wipe) {
+      await disconnectAndWipeUser${C}(userId);
+    }
+  }`
+    : `
+  if (userId) {
+    await authStrategy.revoke(userId);
+    const store = create${C}TokenStore();
+    await store.deleteSessionsForUser(userId);
+  }`;
+
+  return `import { type NextRequest, NextResponse } from "next/server";
 
 import { clear${C}Cookie } from "@/helpers/cookies";
 import { get${C}UserIdFromSession } from "@/helpers/${platform}UserId";
 import { authStrategy } from "@/lib/authStrategy";
-import { ${platform.toUpperCase().replace(/-/g, "_")}_STORE_CONFIG } from "@/lib/storeConfig";
-import { createSupabaseServerClient } from "@/lib/supabaseClient";
+import { create${C}TokenStore } from "@/lib/tokenStore";${wipeImport}
 
 export async function POST(request: NextRequest) {
   const userId = await get${C}UserIdFromSession(request);
-  if (userId) {
-    await authStrategy.revoke(userId);
-    const store = new SupabaseTokenStore(createSupabaseServerClient(), ${platform.toUpperCase().replace(/-/g, "_")}_STORE_CONFIG);
-    await store.deleteSessionsForUser(userId);
-  }
+${wipeBlock}
   await clear${C}Cookie();
   return NextResponse.json({ ok: true });
 }
@@ -3143,13 +3783,11 @@ function genOAuthCallbackRoute(platform: string, auth: AuthBlock) {
     : "";
 
   return `import { getClientKey, rateLimit } from "@mp/shared";
-import { SupabaseTokenStore } from "@mp/token-storage";
 import crypto from "crypto";
 import { type NextRequest, NextResponse } from "next/server";
 
 import { env } from "@/lib/config";
-${dynamicHostImport}import { ${UPPER}_STORE_CONFIG } from "@/lib/storeConfig";
-import { createSupabaseServerClient } from "@/lib/supabaseClient";
+${dynamicHostImport}import { create${C}TokenStore } from "@/lib/tokenStore";
 
 const ${UPPER}_TOKEN_URL = "${tokenUrl}";
 
@@ -3204,7 +3842,7 @@ export async function GET(request: NextRequest) {
   const expiry = expires_in ? new Date(Date.now() + expires_in * 1000).toISOString() : undefined;
 ${resolutionBlock}
 
-  const store = new SupabaseTokenStore(createSupabaseServerClient(), ${UPPER}_STORE_CONFIG);
+  const store = create${C}TokenStore();
   await store.saveConnection({
     userId,
     platformSite,
@@ -3309,18 +3947,31 @@ export async function POST(req: NextRequest) {
 `;
 }
 
-function genSetupRoute(platform: string) {
+function genSetupRoute(platform: string, hasMappings: boolean) {
   const C = toPascal(platform);
-  return `import type { PlatformSetupResponse, UpsertPlatformSetupPayload } from "@mp/task-core";
+  const typeImports = hasMappings
+    ? "PlatformSetupResponse, UpsertPlatformSetupPayload"
+    : "PlatformSetupMapping, PlatformSetupResponse, UpsertPlatformSetupPayload";
+  const serviceImports = hasMappings
+    ? `  getUserSetup,
+  getUserSetupMappings,
+  hasUserConnection,
+  getUserConnection,
+  upsertUserSetup,`
+    : `  getUserSetup,
+  hasUserConnection,
+  getUserConnection,
+  upsertUserSetup,`;
+  const loadSetup = hasMappings
+    ? "const [setup, mappings] = await Promise.all([getUserSetup(userId), getUserSetupMappings(userId)]);"
+    : `const setup = await getUserSetup(userId);
+    const mappings: PlatformSetupMapping[] = [];`;
+  return `import type { ${typeImports} } from "@mp/task-core";
 import { NextRequest, NextResponse } from "next/server";
 
 import { get${C}UserIdFromSession } from "@/helpers/${platform}UserId";
 import {
-  getUserSetup,
-  getUserSetupMappings,
-  hasUserConnection,
-  getUserConnection,
-  upsertUserSetup,
+${serviceImports}
 } from "@/services/${platform}SetupService";
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
@@ -3331,7 +3982,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const connected = await hasUserConnection(userId);
     if (!connected) return NextResponse.json<PlatformSetupResponse>({ connected: false, setup: null, mappings: [] });
 
-    const [setup, mappings] = await Promise.all([getUserSetup(userId), getUserSetupMappings(userId)]);
+    ${loadSetup}
     return NextResponse.json<PlatformSetupResponse>({ connected: true, setup, mappings });
   } catch (error) {
     console.error("Failed to fetch setup:", error);
@@ -3458,13 +4109,33 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 }
 
 function genIssuesRoute(_platform: string) {
-  return `import { NextRequest, NextResponse } from "next/server";
+  return `import type { CreateTaskPayload } from "@mp/task-core";
+import { NextRequest, NextResponse } from "next/server";
 
 import { withAdapter } from "@/lib/platformRoute";
+import { createIssueSchema, parseBody } from "@/lib/schemas/route-schemas";
+
+function getFiltersFromRequest(request: NextRequest) {
+  const searchParams = request.nextUrl.searchParams;
+  const status = searchParams.getAll("status").filter((s) => s.trim() !== "");
+  const priority = searchParams.getAll("priority").filter((p) => p.trim() !== "");
+  const assignee = searchParams.getAll("assignee").filter((a) => a.trim() !== "");
+
+  if (status.length === 0 && priority.length === 0 && assignee.length === 0) return undefined;
+  return {
+    ...(status.length > 0 && { status }),
+    ...(priority.length > 0 && { priority }),
+    ...(assignee.length > 0 && { assignee }),
+  };
+}
 
 export async function GET(request: NextRequest) {
   const projectKey = request.nextUrl.searchParams.get("projectKey");
-  const cursor = request.nextUrl.searchParams.get("cursor") ?? undefined;
+  const cursor =
+    request.nextUrl.searchParams.get("cursor") ??
+    request.nextUrl.searchParams.get("nextPageToken") ??
+    undefined;
+  const filters = getFiltersFromRequest(request);
 
   if (!projectKey?.trim()) {
     return NextResponse.json(
@@ -3474,11 +4145,38 @@ export async function GET(request: NextRequest) {
   }
 
   return withAdapter(request, (adapter) =>
-    adapter.getTasks(projectKey.trim(), cursor?.trim() || undefined),
+    adapter.getTasks(projectKey.trim(), cursor?.trim() || undefined, filters),
   );
 }
 
-// TODO: Add POST handler to create a task (validate body, call adapter.createTask).
+export async function POST(request: NextRequest) {
+  let raw: unknown;
+  try {
+    raw = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
+  }
+
+  const parsed = parseBody(createIssueSchema, raw);
+  if (!parsed.ok) return parsed.response;
+
+  const { projectId, summary, description, priority, assignee, dueDate, parentIssueKey } =
+    parsed.data;
+
+  const payload: CreateTaskPayload = {
+    projectId,
+    issueTypeId: "task",
+    summary: summary.trim(),
+    ...(description != null && { description: description.trim() || undefined }),
+    ...(priority != null && { priority: priority.trim() || undefined }),
+    ...(assignee != null && { assignee: assignee.trim() || undefined }),
+    ...(dueDate != null && { dueDate: dueDate.trim() || undefined }),
+    ...(parentIssueKey != null &&
+      parentIssueKey.trim() && { parentIssueKey: parentIssueKey.trim() }),
+  };
+
+  return withAdapter(request, (adapter) => adapter.createTask(payload));
+}
 `;
 }
 
@@ -3634,6 +4332,38 @@ export async function GET(request: NextRequest) {
   return withAdapter(request, async (adapter) => {
     const hasPermission = await adapter.getPermission(permission, { issueKey, projectKey });
     return { hasPermission };
+  });
+}
+`;
+}
+
+function genUploadAttachmentsRoute(_platform: string) {
+  return `import { NextRequest, NextResponse } from "next/server";
+
+import { withAdapter } from "@/lib/platformRoute";
+
+export async function POST(
+  request: NextRequest,
+  { params }: { params: Promise<{ issueIdOrKey: string }> },
+) {
+  const { issueIdOrKey } = await params;
+  const formData = await request.formData();
+  const file = formData.get("file");
+  if (!file || !(file instanceof File)) {
+    return NextResponse.json(
+      { error: "Missing or invalid file in form (field: file)" },
+      { status: 400 },
+    );
+  }
+
+  const buffer = Buffer.from(await file.arrayBuffer());
+  return withAdapter(request, async (adapter) => {
+    await adapter.addAttachment(issueIdOrKey, {
+      buffer,
+      fileName: file.name,
+      mimeType: file.type || "application/octet-stream",
+    });
+    return { success: true };
   });
 }
 `;

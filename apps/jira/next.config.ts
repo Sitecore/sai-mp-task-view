@@ -17,6 +17,8 @@ const { buildUiShadowTurboAliases } =
   };
 
 const nextConfig: NextConfig = {
+  // Playwright CI uses http://127.0.0.1:3000; Next.js 16 blocks dev HMR/chunks cross-origin without this.
+  allowedDevOrigins: ["127.0.0.1", "localhost"],
   images: {
     dangerouslyAllowSVG: true,
     remotePatterns: [
@@ -45,8 +47,12 @@ const nextConfig: NextConfig = {
     "@mp/shared",
     "@mp/ai",
     "@mp/auth",
+    "@mp/db",
     "@mp/observability",
+    "@azure/web-pubsub",
+    "@azure/web-pubsub-client",
   ],
+  serverExternalPackages: ["pg", "pg-native"],
   // Next 16 defaults to Turbopack; webpack plugins are ignored unless `next dev/build --webpack`.
   // Mirror shadow overrides into Turbopack so app-level @mp/ui/* files win here too.
   turbopack: {

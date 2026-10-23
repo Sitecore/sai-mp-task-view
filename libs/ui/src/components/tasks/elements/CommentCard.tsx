@@ -6,6 +6,7 @@ import { usePlatformCapabilities } from "@mp/task-core";
 
 import { formatCommentDate } from "../../../helpers/formatCommentDate";
 import { type ADFNode, AdfRenderer } from "../../common/AdfRenderer";
+import { HtmlRenderer } from "../../common/HtmlRenderer";
 import { Button } from "../../ui/button";
 import {
   DropdownMenu,
@@ -23,7 +24,7 @@ interface CommentCardProps {
 }
 
 export function CommentCard({ comment, onReply }: CommentCardProps) {
-  const { hasCommentReplies } = usePlatformCapabilities();
+  const { hasCommentReplies, richTextFormat } = usePlatformCapabilities();
 
   return (
     <div className="flex items-start gap-2">
@@ -60,7 +61,13 @@ export function CommentCard({ comment, onReply }: CommentCardProps) {
             </DropdownMenu>
           )}
         </div>
-        <AdfRenderer document={comment.body as ADFNode} />
+        {richTextFormat === "adf" ? (
+          <AdfRenderer document={comment.body as ADFNode} />
+        ) : richTextFormat === "html" ? (
+          <HtmlRenderer html={String(comment.body ?? "")} />
+        ) : (
+          <p className="text-sm whitespace-pre-wrap">{String(comment.body ?? "")}</p>
+        )}
       </div>
     </div>
   );

@@ -49,6 +49,7 @@ export type {
   PlatformCommentsResponse,
   PlatformPermissionResponse,
   PlatformProject,
+  PlatformProjectKind,
   PlatformProjectStatuses,
   PlatformSite,
   PlatformSitesResponse,
@@ -78,6 +79,7 @@ export type {
 } from "./types/setup-scope";
 
 // Utils
+export { adfToHtml } from "./utils/adfToHtml";
 export { adfToPlainText } from "./utils/adfToPlainText";
 export {
   buildPlatformStatusCategory,
@@ -99,6 +101,13 @@ export {
   mappingRequiresTenantSite,
   scopeSelectionsFromSetupRecord,
 } from "./utils/setupScope";
+export {
+  getParentIssueDisplayIdentifier,
+  getScopeDisplayName,
+  getTaskDisplayIdentifier,
+  shouldShowKeyIdentifier,
+  type TaskKeyDisplay,
+} from "./utils/taskDisplay";
 
 // Schemas
 export type { TaskFormSchemaValues } from "./schemas/task-form-schema";
@@ -112,8 +121,6 @@ export {
   PLATFORM_SETUP_SCOPES,
   WRIKE_SETUP_SCOPE,
 } from "./constants/platformSetupScopes";
-export type { System } from "./constants/systems";
-export { SYSTEMS } from "./constants/systems";
 
 // Errors
 export { PlatformApiError } from "./types/errors";

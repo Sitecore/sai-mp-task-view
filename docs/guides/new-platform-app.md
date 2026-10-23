@@ -78,22 +78,23 @@ The `auth:` block drives the generated `src/lib/authStrategy.ts` — a single fi
 
 ### Capability reference
 
-| Key                    | Type   | Effect when `true`                                                                      |
-| ---------------------- | ------ | --------------------------------------------------------------------------------------- |
-| `hasIssueTypes`        | bool   | Generates `GET /api/<platform>/issue-types`; shows issue type field in form             |
-| `hasPriorities`        | bool   | Generates `GET /api/<platform>/project-priorities`; shows priority field                |
-| `hasAssignees`         | bool   | Generates assignees + current-user routes; shows assignee field                         |
-| `hasDueDate`           | bool   | Shows due date field in form                                                            |
-| `hasParentIssue`       | bool   | Shows parent issue picker in form                                                       |
-| `hasAttachments`       | bool   | Generates `GET/DELETE /api/<platform>/attachment/[id]`; shows attachment field          |
-| `hasComments`          | bool   | Generates `GET/POST /api/<platform>/comments`; shows comment section                    |
-| `hasCommentReplies`    | bool   | Enables Reply UI and forwards `replyToCommentId` / author fields in `AddCommentPayload` |
-| `hasSubtasks`          | bool   | Enables subtask display in task details                                                 |
-| `hasStatusTransitions` | bool   | Generates `GET/POST /api/<platform>/issues/[id]/transitions`; shows status picker       |
-| `hasAiWorkBreakdown`   | bool   | Generates AI parse-requirements + workbreakdown CRUD routes                             |
-| `richTextFormat`       | string | `"adf"` (Atlassian), `"markdown"`, or `"plain"` — controls description renderer         |
-| `hasSites`             | bool   | Generates sites + select-site routes; shows site picker on connect screen               |
-| `hasSetupWizard`       | bool   | Generates setup routes and API paths; requires a `setup:` block (see below)             |
+| Key                    | Type   | Effect when `true`                                                                                                                                                  |
+| ---------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hasIssueTypes`        | bool   | Generates `GET /api/<platform>/issue-types`; shows issue type field in form                                                                                         |
+| `hasPriorities`        | bool   | Generates `GET /api/<platform>/project-priorities`; shows priority field                                                                                            |
+| `hasAssignees`         | bool   | Generates assignees + current-user routes; shows assignee field                                                                                                     |
+| `hasDueDate`           | bool   | Shows due date field in form                                                                                                                                        |
+| `hasParentIssue`       | bool   | Shows parent issue picker in form                                                                                                                                   |
+| `hasAttachments`       | bool   | Generates `GET/DELETE /api/<platform>/attachment/[id]` and `POST …/issues/[id]/attachments`; create/edit providers use `usePlatformUploadAttachments` from `@mp/ui` |
+| `hasComments`          | bool   | Generates `GET/POST /api/<platform>/comments`; shows comment section                                                                                                |
+| `hasCommentReplies`    | bool   | Enables Reply UI and forwards `replyToCommentId` / author fields in `AddCommentPayload`                                                                             |
+| `hasSubtasks`          | bool   | Enables subtask display in task details                                                                                                                             |
+| `hasStatusTransitions` | bool   | Generates `GET/POST /api/<platform>/issues/[id]/transitions`; shows status picker                                                                                   |
+| `hasAiWorkBreakdown`   | bool   | Generates AI parse-requirements + workbreakdown CRUD routes                                                                                                         |
+| `dueDateDisplay`       | string | `"date"` or `"datetime"` — read-only due date formatting in task details (`PPP` / `PPP p`)                                                                          |
+| `richTextFormat`       | string | `"adf"`, `"markdown"`, or `"plain"` — format used by the platform for descriptions                                                                                  |
+| `hasSites`             | bool   | Generates sites + select-site routes; shows site picker on connect screen                                                                                           |
+| `hasSetupWizard`       | bool   | Generates setup routes and API paths; requires a `setup:` block (see below)                                                                                         |
 
 ### Setup scope levels (`setup:` block)
 
@@ -187,7 +188,7 @@ Setup records store generalized scope state in JSONB:
 }
 ```
 
-Jira dual-writes legacy columns (`jira_site_id`, `default_project_key`, …) during migration. New platforms should write `scope_selections` only.
+Jira dual-writes legacy columns (`jira_site_id`, `default_project_key`, …) during migration. New platforms write `scope_selections` only. The generated `*_user_setup` table stores that JSONB column and derives `defaultProjectId` / `defaultProjectKey` from the leaf scope selection when a row is read.
 
 Client upsert payload:
 
@@ -301,6 +302,69 @@ The generator will:
 2. Write all scaffold files into `apps/trello/`
 3. Generate conditional API route stubs
 4. Register `trello` as an NX project
+5. On first-time generation (default), create an initial git commit: `chore: scaffold <platform> app`
+
+Use `--initialCommit=false` to skip the commit, or `--dryRun` to preview changes without writing files.
+
+---
+
+## Post-scaffold checklist
+
+The generator produces a **compilable skeleton**, not a working integration. After `nx g @mp/generators:platform-app`, work through this list before expecting tasks, filters, or attachments to function end-to-end.
+
+### Commit order
+
+1. **Shared libraries first** — If you added or changed `@mp/ui` or `@mp/task-core` hooks (e.g. `usePlatformUploadAttachments`), merge those **before** or **in the same PR** as the first platform scaffold. Generated create/edit providers import from `@mp/ui`; another clone that only has `apps/<platform>/` will not build without the matching lib exports.
+2. **Initial scaffold commit** — By default the generator commits only:
+   - `apps/<platform>/`
+   - `eslint.config.mjs`, `tsconfig.base.json`
+   - `libs/task-core/src/constants/systems.ts` and `platformSetupScopes.ts` (when present)
+   - `db/schema.sql`
+
+   It does **not** commit `libs/ui` changes. Keep framework and app commits separate when possible.
+
+3. **Implementation commits** — Platform-specific adapter, enrichment, filters, and route handler bodies belong in follow-up commits on the same branch.
+
+### What the generator provides vs what you implement
+
+| Provided by generator                                      | You implement manually                                                                 |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Route stubs (`withAdapter`, TODO bodies)                   | HTTP adapter methods (`*Adapter.ts`)                                                   |
+| `*ServiceAdapter.ts` bridge (basic or TODO stubs)          | Full `getTasks` / `getTask` when API YAML uses enrichment transforms                   |
+| Create/edit providers wired to `@mp/ui` hooks              | `*TaskFilters.ts` or equivalent (query-param + client-side filter mapping)             |
+| `POST …/issues/[id]/attachments` when `hasAttachments`     | `addAttachment` in adapter (merge auth headers with `form.getHeaders()` for multipart) |
+| `capabilities/<platform>.api.yaml` → `generated/` mappings | `*Enrichment.ts`, `*Payloads.ts` when statuses/users need ID resolution                |
+| Contract test stub                                         | Mock adapter + passing contract suite                                                  |
+
+### Enrichment platforms (`*.api.yaml` with ID-resolution transforms)
+
+When field mappings reference related entities (workflows, contacts, custom statuses), the generator sets `hasEnrichmentTransforms` and emits **TODO stubs** for `getTasks`, `getTask`, and `buildEnrichmentContext` in `*ServiceAdapter.ts`. The app compiles but returns empty tasks until you:
+
+1. Implement `buildEnrichmentContext` (load lookup maps).
+2. Wire `getTasks` / `getTask` to call the HTTP adapter, enrich, then normalize.
+3. Add any platform-specific helpers (e.g. workflow/space resolution, logical-folder handling).
+
+See `apps/wrike` for a reference: `wrikeEnrichment.ts`, `wrikePayloads.ts`, `wrikeTaskFilters.ts`.
+
+### Attachments (`hasAttachments: true`)
+
+- **UI** — Shared `TaskDetails` and create/edit providers in `@mp/ui` handle upload and preview; no per-app React duplication needed.
+- **BFF** — Generator creates download (`attachment/[id]`) and upload (`issues/[id]/attachments`) routes.
+- **Adapter** — Implement `addAttachment`, `getAttachmentContent`, and `deleteAttachment` on the HTTP adapter. For multipart uploads, never let `form.getHeaders()` replace the `Authorization` header; merge both.
+
+### Re-scaffolding an existing app
+
+`writeRouteStub` skips files that already exist. If an app was scaffolded before a generator fix (e.g. upload route), run with `--update` to add **new** stubs only, or add missing routes by hand. Use `--force` only when you intend to overwrite manual edits.
+
+### Verify before merging
+
+```bash
+npx nx run <platform>:typecheck
+npx nx run <platform>:test
+npx nx run <platform>:audit-capabilities
+npx nx run <platform>:validate-mappings    # when *.api.yaml exists
+npx nx run <platform>:validate-http-adapter
+```
 
 ---
 
@@ -338,7 +402,8 @@ apps/trello/
 │   │           ├── assignees/route.ts          # [hasAssignees]
 │   │           ├── current-user/route.ts       # [hasAssignees]
 │   │           ├── comments/route.ts           # [hasComments]
-│   │           ├── attachment/[id]/route.ts    # [hasAttachments]
+│   │           ├── attachment/[id]/route.ts    # GET/DELETE [hasAttachments]
+│   │           ├── issues/[issueIdOrKey]/attachments/route.ts  # POST upload [hasAttachments]
 │   │           └── permissions/route.ts
 │   ├── components/
 │   │   ├── connections/
@@ -359,7 +424,8 @@ apps/trello/
 │   │   ├── authStrategy.ts                     # OAuth/API-key strategy — fully generated, no TODOs
 │   │   ├── axiosClient.ts                      # Axios instance + interceptors
 │   │   ├── platformRoute.ts                    # withAdapter() + withAdapterOrEmpty() helpers
-│   │   ├── storeConfig.ts                      # TRELLO_STORE_CONFIG (Supabase table/column names)
+│   │   ├── storeConfig.ts                      # TRELLO_STORE_CONFIG (Postgres table/column names)
+│   │   ├── tokenStore.ts                       # createTrelloTokenStore()
 │   │   ├── trelloHost.ts                       # SSRF-safe host validator  [hasDynamicHost only]
 │   │   └── repairTrelloPlatformSite.ts         # backfill host for legacy connections  [hasDynamicHost only]
 │   ├── platforms/
@@ -466,7 +532,7 @@ getTrelloApiContext(userId: string): Promise<{ adapter: TrelloAdapter; token: Pl
 
 Every `TrelloServiceAdapter` method calls this to get a ready-to-use adapter + valid token. You do not need to edit this file unless you add API routes that bypass `TrelloServiceAdapter` (e.g. a webhook handler).
 
-**`trelloSetupService.ts`** — generated when `hasSetupWizard: true`. Contains the full Supabase database layer for user setup: `getUserSetup`, `upsertUserSetup`, `completeUserSetup`, `getUserSetupMappings`, `upsertUserSetupMappings`, `hasUserConnection`, and `getUserConnection`. The implementation is derived from the `setup:` block in your YAML. You only need to fill in any platform-specific validation (e.g. an SSRF host check in `getUserConnection` when `hasDynamicHost: true`).
+**`trelloSetupService.ts`** — generated when `hasSetupWizard: true`. Contains the Azure PostgreSQL layer for user setup: `getUserSetup`, `upsertUserSetup`, `completeUserSetup`, `hasUserConnection`, and `getUserConnection`. When `externalResourceMappings: true` it also emits `getUserSetupMappings`, `upsertUserSetupMappings`, and deletes `*_site_project_mappings` from `disconnectAndWipeUser`. The implementation is derived from the `setup:` block in your YAML. You only need to fill in any platform-specific validation (e.g. an SSRF host check in `getUserConnection` when `hasDynamicHost: true`).
 
 > **Do not add platform-specific React hooks.** Use the generic hooks from `@mp/ui` (`usePlatformAssignees`, `usePlatformCurrentUser`, `usePlatformConnectionStatus`) — they work for any platform via the `PlatformApiProvider` context that the scaffold already sets up.
 
@@ -482,7 +548,7 @@ Redirect the user to the platform's OAuth authorization URL (or accept an API ke
 
 ### `callback/route.ts` _(hasOAuth)_
 
-Exchange the `code` query parameter for access + refresh tokens. Store them via `SupabaseTokenStore` and set the session cookie. Redirect back to the app.
+Exchange the `code` query parameter for access + refresh tokens. Store them via `PostgresTokenStore` and set the session cookie. Redirect back to the app.
 
 ### `refresh/route.ts` _(hasOAuth)_
 
@@ -500,9 +566,9 @@ The `axiosClient.ts` generated by the scaffold includes request interceptors tha
 
 ### `src/helpers/trelloUserId.ts`
 
-For **OAuth platforms** (`hasOAuth: true`) this file is fully generated — it reads the session cookie and resolves the userId via `SupabaseTokenStore.lookupSession`. No changes needed.
+For **OAuth platforms** (`hasOAuth: true`) this file is fully generated — it reads the session cookie and resolves the userId via `PostgresTokenStore.lookupSession`. No changes needed.
 
-For **non-OAuth platforms** (`hasOAuth: false`, e.g. API key) a `// TODO:` stub is generated instead. Implement `getTrelloUserIdFromSession` to return the userId (the key used to look up the user's stored credentials in Supabase) or `null` if the request is unauthenticated. Common patterns: decode a JWT from an Authorization header, look up an API key owner, or read from a Supabase auth session.
+For **non-OAuth platforms** (`hasOAuth: false`, e.g. API key) a `// TODO:` stub is generated instead. Implement `getTrelloUserIdFromSession` to return the userId (the key used to look up the user's stored credentials in Azure PostgreSQL) or `null` if the request is unauthenticated. Common patterns: decode a JWT from an Authorization header, look up an API key owner, or read from a session cookie.
 
 ---
 
@@ -522,14 +588,18 @@ TRELLO_CLIENT_ID=
 TRELLO_CLIENT_SECRET=
 TRELLO_REDIRECT_URI=http://localhost:3000/api/auth/trello/callback
 
-# Storage (Supabase or equivalent)
-NEXT_PUBLIC_SUPABASE_URL=
-NEXT_PUBLIC_SUPABASE_ANON_KEY=
-SUPABASE_SERVICE_ROLE_KEY=
+# Azure PostgreSQL
+DATABASE_URL=
+
+# Optional
+TRELLO_WEBHOOK_SECRET=
+AZURE_WEBPUBSUB_CONNECTION_STRING=
 
 # App
 NEXT_PUBLIC_APP_URL=http://localhost:3000
 ```
+
+`AZURE_WEBPUBSUB_CONNECTION_STRING` is declared as optional so a new app can adopt the same real-time sync pattern as `apps/jira` and `apps/wrike`: an inbound webhook route publishes the changed entity ID to an [Azure Web PubSub](https://learn.microsoft.com/azure/azure-web-pubsub/) hub, and a session-gated `/api/<platform>/negotiate` route hands the browser a short-lived client access URL. The generator does not scaffold those routes — see `apps/jira/src/app/api/jira/negotiate/route.ts` and `apps/jira/src/hooks/useJiraWebhookSync.ts` for a reference implementation. Leave the variable unset to fall back to polling.
 
 ---
 
@@ -613,10 +683,12 @@ Add the same variables from your `.env.local` in the Vercel project's **Settings
 TRELLO_CLIENT_ID
 TRELLO_CLIENT_SECRET
 TRELLO_REDIRECT_URI          # e.g. https://trello.yourapp.com/api/auth/trello/callback
-NEXT_PUBLIC_SUPABASE_URL
-NEXT_PUBLIC_SUPABASE_ANON_KEY
-SUPABASE_SERVICE_ROLE_KEY
+DATABASE_URL
 NEXT_PUBLIC_APP_URL          # your production domain
+
+# Optional
+TRELLO_WEBHOOK_SECRET               # required in production if you register webhooks
+AZURE_WEBPUBSUB_CONNECTION_STRING   # omit to use polling instead of real-time push
 ```
 
 ### Deploying multiple apps from the same repo
@@ -694,8 +766,32 @@ runAdapterContractSuite(() => new TrelloServiceAdapter("test-user-id"));
 See `apps/jira/src/platforms/__tests__/JiraServiceAdapter.contract.spec.ts` for a complete
 reference implementation.
 
+### Route / auth unit tests
+
+The generator also scaffolds route-level Vitest specs under
+`apps/<platform>/src/test/__tests__/<platform>/` (Jira layout):
+
+| Spec                                             | Covers                                                    |
+| ------------------------------------------------ | --------------------------------------------------------- |
+| `<platform>-issues-get.spec.ts`                  | `GET /api/<platform>/issues`                              |
+| `<platform>-issues-post.spec.ts`                 | `POST /api/<platform>/issues`                             |
+| `<platform>-projects.spec.ts`                    | `GET /api/<platform>/projects` (`emptyOnNoAuth`)          |
+| `auth-<platform>-status.spec.ts`                 | `GET /api/auth/<platform>/status`                         |
+| `auth-<platform>-refresh.spec.ts`                | `POST /api/auth/<platform>/refresh` (oauth2-refresh only) |
+| `auth-negative.spec.ts`                          | disconnect + comments/transitions auth rejection          |
+| `helpers/get<Platform>UserIdFromSession.spec.ts` | session cookie → account id                               |
+
+These are written on first scaffold and on `--update` when missing (idempotent).
+Assertions match generated `withAdapter` / auth route behavior — not Jira-only quirks.
+
+Run them with:
+
+```bash
+npx nx run <platform>:test
+```
+
 ### Requirements
 
 - The contract test must pass (`npx vitest run apps/<platform>/src/platforms/__tests__/`) **before** opening a PR.
-- Mock every function imported from `@/services/<platform>Service` — do not let tests hit real Supabase or platform APIs.
+- Mock every function imported from `@/services/<platform>Service` — do not let tests hit the database or platform APIs.
 - Verify the test count: `runAdapterContractSuite` runs 33 assertions; if the count is lower, a method is missing from the adapter.

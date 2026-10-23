@@ -1,0 +1,107 @@
+<%_ if (concreteImpl) { _%>
+import type { PlatformE2eScenarioContext } from "task-e2e";
+import {
+  assertConnectedLabel,
+  assertCreateTaskButton,
+  assertCreateTaskButtonDisabled,
+  assertCreateTaskButtonEnabled,
+  assertCreateTaskForm,
+<%_ if (hasAttachments) { _%>
+  assertTaskAttachmentPendingFilename,
+  assertTaskAttachmentsField,
+<%_ } _%>
+  assertTaskListRowVisible,
+  assertTaskListSummaryVisible,
+<%_ if (hasAttachments) { _%>
+  attachTaskFiles,
+  beginWaitingForAttachmentUpload,
+<%_ } _%>
+  beginWaitingForTaskCreate,
+  beginWaitingForTaskListShellData,
+  clickCreateTaskButton,
+<%_ if (hasAttachments) { _%>
+  E2E_NEW_ATTACHMENT_FILENAME,
+<%_ } _%>
+  fillMinimalCreateForm,
+  gotoTaskManager,
+  installTaskCreateApiMocks,
+  selectTaskListScopeByName,
+  submitTaskForm,
+  TASK_CREATE_E2E_DEMO_PROJECT,
+  TASK_CREATE_E2E_NEW_TASK_SUMMARY,
+  waitForTaskListProjectsMock,
+} from "task-e2e";
+
+const SCOPE_LABEL = "<%= taskListScopeLevelLabel %>";
+
+/** E2E scenario: create a task in <%= platformDisplay %>. */
+export async function createTask({
+  page,
+  platformConfig,
+  connection,
+}: PlatformE2eScenarioContext): Promise<void> {
+  const createPermissions = { canCreate: false };
+
+  await connection.mockConnectionStatus(true);
+<%_ if (hasSetupWizard) { _%>
+  await connection.mockSetupComplete();
+<%_ } _%>
+  await installTaskCreateApiMocks(page, platformConfig, { permissions: createPermissions });
+
+  const shellDataReady = beginWaitingForTaskListShellData(page, platformConfig);
+  await gotoTaskManager(page, platformConfig);
+  await shellDataReady;
+  await waitForTaskListProjectsMock(page, platformConfig);
+  await assertConnectedLabel(page, platformConfig);
+
+  await selectTaskListScopeByName(page, SCOPE_LABEL, TASK_CREATE_E2E_DEMO_PROJECT.name);
+  await assertCreateTaskButtonDisabled(page);
+
+  createPermissions.canCreate = true;
+  const shellDataReadyAfterReload = beginWaitingForTaskListShellData(page, platformConfig);
+  await page.reload();
+  await shellDataReadyAfterReload;
+  await waitForTaskListProjectsMock(page, platformConfig);
+  await assertConnectedLabel(page, platformConfig);
+
+  await selectTaskListScopeByName(page, SCOPE_LABEL, TASK_CREATE_E2E_DEMO_PROJECT.name);
+  await assertCreateTaskButtonEnabled(page);
+  await clickCreateTaskButton(page);
+  await assertCreateTaskForm(page);
+
+  await fillMinimalCreateForm(page, platformConfig, {
+    summary: TASK_CREATE_E2E_NEW_TASK_SUMMARY,
+<%_ if (hasIssueTypes) { _%>
+    issueTypeLabel: "Task",
+<%_ } _%>
+  });
+
+<%_ if (hasAttachments) { _%>
+  await assertTaskAttachmentsField(page);
+  await attachTaskFiles(page, E2E_NEW_ATTACHMENT_FILENAME);
+  await assertTaskAttachmentPendingFilename(page, E2E_NEW_ATTACHMENT_FILENAME);
+<%_ } _%>
+
+  const createResponse = beginWaitingForTaskCreate(page, platformConfig);
+<%_ if (hasAttachments) { _%>
+  const attachmentUpload = beginWaitingForAttachmentUpload(page, platformConfig);
+<%_ } _%>
+  await submitTaskForm(page);
+  const created = await createResponse;
+<%_ if (hasAttachments) { _%>
+  await attachmentUpload;
+<%_ } _%>
+
+  await assertCreateTaskButton(page);
+  await assertTaskListRowVisible(page, created.key);
+  await assertTaskListSummaryVisible(page, TASK_CREATE_E2E_NEW_TASK_SUMMARY);
+}
+<%_ } else { _%>
+import type { PlatformE2eScenarioContext } from "task-e2e";
+import { scenarioNotImplemented } from "task-e2e";
+
+/** E2E scenario: create a task in <%= platformDisplay %>. */
+export async function createTask(_ctx: PlatformE2eScenarioContext): Promise<void> {
+  scenarioNotImplemented("createTask");
+}
+<%_ } _%>
