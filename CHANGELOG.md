@@ -1,3 +1,13 @@
+## 2.0.0 (2026-10-27)
+
+### 🚀 Features
+
+- db migration from supabase to azure postgres ([64356ad](https://github.com/Sitecore/sai-mp-task-view/commit/64356ad87626afe2aef26ee2b92cf212c1fbfddc))
+
+### 🩹 Fixes
+
+- fixed changelog workflows ([9b68111](https://github.com/Sitecore/sai-mp-task-view/commit/9b6811112b507c0cd3255d40e7c2fe21fb6054db))
+
 ## 1.1.0 (2026-06-03)
 
 ### 🚀 Features
