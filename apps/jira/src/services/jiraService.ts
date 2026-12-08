@@ -642,33 +642,37 @@ export const upsertUserSetupMappings = async (
 
   if (mappings.length === 0) return [];
 
-  const values: unknown[] = [];
-  const placeholders = mappings.map((m, index) => {
-    const offset = index * 10;
-    values.push(
-      userId,
-      connectionId,
-      m.externalResourceId,
-      m.externalResourceName ?? null,
-      m.siteId ?? null,
-      m.siteUrl ?? null,
-      m.siteName ?? null,
-      m.projectId,
-      m.projectKey,
-      m.projectName ?? null,
-    );
-    return `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4}, $${offset + 5}, $${offset + 6}, $${offset + 7}, $${offset + 8}, $${offset + 9}, $${offset + 10})`;
-  });
-
+  // SQL text is constant. Mapping fields are bound parameters, never interpolated.
   try {
     const { rows } = await query<Record<string, unknown>>(
       `insert into jira_site_project_mappings (
          user_id, jira_connection_id, sai_site_id, sai_site_name,
          jira_site_id, jira_site_url, jira_site_name,
          jira_project_id, jira_project_key, jira_project_name
-       ) values ${placeholders.join(", ")}
+       )
+       select $1, $2, t.sai_site_id, t.sai_site_name,
+              t.jira_site_id, t.jira_site_url, t.jira_site_name,
+              t.jira_project_id, t.jira_project_key, t.jira_project_name
+       from unnest(
+         $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
+         $8::text[], $9::text[], $10::text[]
+       ) as t(
+         sai_site_id, sai_site_name, jira_site_id, jira_site_url, jira_site_name,
+         jira_project_id, jira_project_key, jira_project_name
+       )
        returning *`,
-      values,
+      [
+        userId,
+        connectionId,
+        mappings.map((m) => m.externalResourceId),
+        mappings.map((m) => m.externalResourceName ?? null),
+        mappings.map((m) => m.siteId ?? null),
+        mappings.map((m) => m.siteUrl ?? null),
+        mappings.map((m) => m.siteName ?? null),
+        mappings.map((m) => m.projectId),
+        mappings.map((m) => m.projectKey),
+        mappings.map((m) => m.projectName ?? null),
+      ],
     );
     return rows.map((row) => mapSetupMappingRow(row));
   } catch (err) {
