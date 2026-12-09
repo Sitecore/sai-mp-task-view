@@ -1,4 +1,4 @@
-## 2.0.0 (2026-10-27)
+## 2.0.1 (2026-12-09)
 
 ### 🚀 Features
 
@@ -123,6 +123,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Project-specific Jira priorities retrieval and UI integration (#39)
 - Permission checks for issue actions (create, edit, delete, transition) with refactored permission handling (#43)
 - Project selection and update functionality in Jira integration (#49)
+- Added LISENCE.md file for project (#21)
 
 ### Changed
 
@@ -160,6 +161,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added Dependabot configuration for automated npm and GitHub Actions dependency updates
 - Documented vulnerability response SLA by severity level
 - Moved `supertest` and `@vitejs/plugin-react` from production to dev dependencies
+- Fixed `SQL Injection` issue on sites mapping routes on available proejcts and updated the route template files on generator
 
 ### CI & Testing
 
